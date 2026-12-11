@@ -27,10 +27,11 @@ tmin = -0.2
 tmax = 1.0
 whiten = True
 
-project_dir = 'data/things-eeg'
+code_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+project_dir = os.path.join(os.path.dirname(code_root), 'data', 'things-eeg')
 
 # save_dir = os.path.join(project_dir,f'Preprocessed_data_{re_sfreq}Hz_whiten', 'sub-'+format(sub,'02'))
-save_dir = os.path.join(project_dir,f'Preprocessed_data', 'sub-'+format(sub,'02'))
+save_dir = os.path.join(project_dir, 'preprocess_data', 'sub-'+format(sub,'02'))
 
 os.makedirs(save_dir, exist_ok=True)
 
@@ -184,7 +185,7 @@ del whitened_test
 
 # 'img': duplicated_images,
 # 'label': label,
-img_directory = f'data/things-eeg/Image_set/test_images'
+img_directory = os.path.join(project_dir, 'image_set', 'test_images')
 all_folders = [d for d in os.listdir(img_directory) if os.path.isdir(os.path.join(img_directory, d))]
 all_folders.sort()
 images = []
@@ -194,7 +195,7 @@ for i,folder in enumerate(all_folders):
     folder_path = os.path.join(img_directory, folder)
     all_images = [img for img in os.listdir(folder_path) if img.lower().endswith(('.png', '.jpg', '.jpeg'))]
     all_images.sort()
-    images.extend(os.path.join(folder_path, img).rsplit("Image_set/")[-1] for img in all_images)
+    images.extend(os.path.relpath(os.path.join(folder_path, img), os.path.join(project_dir, 'image_set')).replace('\\', '/') for img in all_images)
     labels.extend([i for img in all_images])
     texts.extend([img.rsplit('_',1)[0] for img in all_images])
 img_list = np.tile(np.array(images)[:, np.newaxis], (1, 80))
@@ -254,22 +255,17 @@ for i in range(len(np.unique(img_cond))):
     
 del ordered_data
 
-img_directory = f'data/things-eeg/Image_set/train_images'
+img_directory = os.path.join(project_dir, 'image_set', 'train_images')
 all_folders = [d for d in os.listdir(img_directory) if os.path.isdir(os.path.join(img_directory, d))]
 all_folders.sort()
 images = []  
 labels = []
 texts = []
-for i,folder in enumerate(# `all_folders` is a list that is being used to store the names of all the
-# folders present in the specified directory `img_directory`. In this code
-# snippet, `all_folders` is being populated with the names of the folders
-# found within the `img_directory` path. These folders are then sorted in
-# alphabetical order.
-all_folders):
+for i,folder in enumerate(all_folders):
     folder_path = os.path.join(img_directory, folder)
     all_images = [img for img in os.listdir(folder_path) if img.lower().endswith(('.png', '.jpg', '.jpeg'))]
     all_images.sort()
-    images.extend(os.path.join(folder_path, img).rsplit("Image_set/")[-1].replace('\\','/') for img in all_images)
+    images.extend(os.path.relpath(os.path.join(folder_path, img), os.path.join(project_dir, 'image_set')).replace('\\', '/') for img in all_images)
     labels.extend([i for img in all_images])
     texts.extend([img.rsplit('_',1)[0] for img in all_images])
     

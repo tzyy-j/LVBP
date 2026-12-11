@@ -13,7 +13,9 @@ root_dir =  os.path.dirname(os.path.abspath(__file__))
 print(root_dir)
 
 sys.path.append(root_dir)
+sys.path.append(os.path.join(root_dir, 'preprocess'))
 import models
+from freq_views import get_experiment_config, view_keys as freq_view_keys
 
 import tqdm
 import torch.nn.functional as F
@@ -74,13 +76,18 @@ def create_logger(logger_file_path):
 
 
 class Pair_dataset(Dataset):
-    def __init__(self,eeg_data,blur_features,index_dict,use_filter = False,low_freq = 0.1, high_freq = 50.0,select_period = [0,250]):
+    def __init__(self,eeg_data,blur_features,index_dict,view_levels=None,use_filter = False,low_freq = 0.1, high_freq = 50.0,select_period = [0,250]):
         super().__init__()
 
         self.blur_features = blur_features
         self.eeg_data = eeg_data
         self.index_dict = index_dict
         self.selected_period = select_period
+        # MultiFreq keys: lf_1..lf_6, hf_1..hf_6 (feature dict keys without prefix)
+        if view_levels is None:
+            view_levels = ['lf_1','lf_2','lf_3','lf_4','lf_5','lf_6',
+                           'hf_1','hf_2','hf_3','hf_4','hf_5','hf_6']
+        self.view_levels = view_levels
 
         if use_filter:
             self.eeg_data = butter_bandpass_filter(self.eeg_data, low_freq, high_freq, fs=250, order=4)
@@ -93,28 +100,18 @@ class Pair_dataset(Dataset):
     def __getitem__(self, index):
             x       = self.eeg_data[index][:,self.selected_period[0]:self.selected_period[1]].float()
             x_key   = self.index_dict[index].replace('\\','/')
-  
+
             sample  = {
                 'eeg': x,
                 'x_key':  x_key,
-                'l_1':    self.blur_features['1'][x_key].float(),
-                'l_3':    self.blur_features['3'][x_key].float(),
-                'l_9':    self.blur_features['9'][x_key].float(),
-                'l_15':   self.blur_features['15'][x_key].float(),
-                'l_21':   self.blur_features['21'][x_key].float(),
-                'l_27':   self.blur_features['27'][x_key].float(),
-                'l_33':   self.blur_features['33'][x_key].float(),
-                'l_39':   self.blur_features['39'][x_key].float(),
-                'l_45':   self.blur_features['45'][x_key].float(),
-                'l_51':   self.blur_features['51'][x_key].float(),
-                'l_57':   self.blur_features['57'][x_key].float(),
-                'l_63':   self.blur_features['63'][x_key].float(),
             }
+            for level in self.view_levels:
+                sample[level] = self.blur_features[level][x_key].float()
 
             return sample
-    
 
-def get_dataset(base_path,sub,cross_sub,select_channels = ['P7', 'P5', 'P3', 'P1','Pz', 'P2', 'P4', 'P6', 'P8', 'PO7', 'PO3', 'POz', 'PO4', 'PO8','O1', 'Oz', 'O2'],use_filter = False,low_freq = 0.1, high_freq = 50.0,select_period = [0,250]):
+
+def get_dataset(base_path,sub,cross_sub,select_channels = ['P7', 'P5', 'P3', 'P1','Pz', 'P2', 'P4', 'P6', 'P8', 'PO7', 'PO3', 'POz', 'PO4', 'PO8','O1', 'Oz', 'O2'],use_filter = False,low_freq = 0.1, high_freq = 50.0,select_period = [0,250],view_levels=None,feature_tag='MultiFreq_lf6_hf6_orig_RN50'):
     channels = ['Fp1', 'Fp2', 'AF7', 'AF3', 'AFz', 'AF4', 'AF8', 'F7', 'F5', 'F3',
                         'F1', 'F2', 'F4', 'F6', 'F8', 'FT9', 'FT7', 'FC5', 'FC3', 'FC1', 
                         'FCz', 'FC2', 'FC4', 'FC6', 'FT8', 'FT10', 'T7', 'C5', 'C3', 'C1',
@@ -124,18 +121,17 @@ def get_dataset(base_path,sub,cross_sub,select_channels = ['P7', 'P5', 'P3', 'P1
                         'O1', 'Oz', 'O2']
     selected_idx = [channels.index(ch) for ch in select_channels]
 
-    # load blurring img feature
-    train_blur_feature_path = os.path.join(base_path,'Image_feature',"MultiBlur_RN50_train.pt")
+    train_blur_feature_path = os.path.join(base_path,'Image_feature',"{}_train.pt".format(feature_tag))
     train_blur_feature = torch.load(train_blur_feature_path,weights_only=False)
 
-    test_blur_feature_path = os.path.join(base_path,'Image_feature',"MultiBlur_RN50_test.pt")
+    test_blur_feature_path = os.path.join(base_path,'Image_feature',"{}_test.pt".format(feature_tag))
     test_blur_feature = torch.load(test_blur_feature_path,weights_only=False)
 
     eeg_data = []
 
     if cross_sub == False:
 
-        train_data_path = os.path.join(base_path,'Preprocessed_data','sub-{:02}'.format(sub),'train.pt')   
+        train_data_path = os.path.join(base_path,'preprocess_data','sub-{:02}'.format(sub),'train.pt')   
         loaded_data = torch.load(train_data_path,weights_only=False)
         loaded_data['eeg'] = torch.from_numpy(loaded_data['eeg'])
 
@@ -151,16 +147,16 @@ def get_dataset(base_path,sub,cross_sub,select_channels = ['P7', 'P5', 'P3', 'P1
         val_eeg_data   = eeg_data[random_index[int(eeg_data.shape[0]*0.95):]]
         val_index_dict = index_dict[random_index[int(eeg_data.shape[0]*0.95):]]
 
-        train_dataset  =  Pair_dataset(train_eeg_data,train_blur_feature,train_index_dict,use_filter,low_freq,high_freq,select_period)
-        val_dataset    =  Pair_dataset(val_eeg_data,train_blur_feature,val_index_dict,use_filter,low_freq,high_freq,select_period)
+        train_dataset  =  Pair_dataset(train_eeg_data,train_blur_feature,train_index_dict,view_levels,use_filter,low_freq,high_freq,select_period)
+        val_dataset    =  Pair_dataset(val_eeg_data,train_blur_feature,val_index_dict,view_levels,use_filter,low_freq,high_freq,select_period)
 
-        test_data_path = os.path.join(base_path,'Preprocessed_data','sub-{:02}'.format(sub),'test.pt')   
+        test_data_path = os.path.join(base_path,'preprocess_data','sub-{:02}'.format(sub),'test.pt')   
         loaded_data = torch.load(test_data_path,weights_only=False)
         loaded_data['eeg'] = torch.from_numpy(loaded_data['eeg'])
         test_eeg_data    = loaded_data['eeg'][:,:,selected_idx].mean(axis=1)
         test_index_dict  = loaded_data['img'][:,0]
 
-        test_dataset = Pair_dataset(test_eeg_data,test_blur_feature,test_index_dict,use_filter,low_freq,high_freq,select_period)
+        test_dataset = Pair_dataset(test_eeg_data,test_blur_feature,test_index_dict,view_levels,use_filter,low_freq,high_freq,select_period)
 
     else:
 
@@ -173,7 +169,7 @@ def get_dataset(base_path,sub,cross_sub,select_channels = ['P7', 'P5', 'P3', 'P1
         test_index_dict  = []
         for i in range(1,11):
             if i == sub:
-                data_path   = os.path.join(base_path,'Preprocessed_data','sub-{:02}'.format(i),'test.pt')   
+                data_path   = os.path.join(base_path,'preprocess_data','sub-{:02}'.format(i),'test.pt')   
                 loaded_data = torch.load(data_path,weights_only=False)
                 loaded_data['eeg'] = torch.from_numpy(loaded_data['eeg'])
 
@@ -181,7 +177,7 @@ def get_dataset(base_path,sub,cross_sub,select_channels = ['P7', 'P5', 'P3', 'P1
                 test_index_dict  = loaded_data['img'][:,0]
 
             else:
-                data_path = os.path.join(base_path,'Preprocessed_data','sub-{:02}'.format(i),'train.pt')   
+                data_path = os.path.join(base_path,'preprocess_data','sub-{:02}'.format(i),'train.pt')   
                 loaded_data = torch.load(data_path,weights_only=False)
                 loaded_data['eeg'] = torch.from_numpy(loaded_data['eeg'])
                 eeg_data    = loaded_data['eeg'][:,:,selected_idx].mean(axis=1)
@@ -197,9 +193,9 @@ def get_dataset(base_path,sub,cross_sub,select_channels = ['P7', 'P5', 'P3', 'P1
         train_eeg_data = torch.cat(train_eeg_data,dim=0)
         val_eeg_data   = torch.cat(val_eeg_data,dim=0)
 
-        train_dataset = Pair_dataset(train_eeg_data,train_blur_feature,train_index_dict,use_filter,low_freq,high_freq,select_period)
-        val_dataset   = Pair_dataset(val_eeg_data,train_blur_feature,val_index_dict,use_filter,low_freq,high_freq,select_period)
-        test_dataset  = Pair_dataset(test_eeg_data,test_blur_feature,test_index_dict,use_filter,low_freq,high_freq,select_period)
+        train_dataset = Pair_dataset(train_eeg_data,train_blur_feature,train_index_dict,view_levels,use_filter,low_freq,high_freq,select_period)
+        val_dataset   = Pair_dataset(val_eeg_data,train_blur_feature,val_index_dict,view_levels,use_filter,low_freq,high_freq,select_period)
+        test_dataset  = Pair_dataset(test_eeg_data,test_blur_feature,test_index_dict,view_levels,use_filter,low_freq,high_freq,select_period)
 
     return  train_dataset,val_dataset,test_dataset
 
@@ -268,7 +264,7 @@ def train(params,logger):
     base_path = params['data_path']
     print(base_path)
 
-    train_dataset,val_dataset,test_dataset = get_dataset(base_path,params['sub'],params['cross_subject'],params['select_chs'],params['use_filter'],params['low_freq'], params['high_freq'],params['select_period'])
+    train_dataset,val_dataset,test_dataset = get_dataset(base_path,params['sub'],params['cross_subject'],params['select_chs'],params['use_filter'],params['low_freq'], params['high_freq'],params['select_period'],params['blur_level'],params['feature_tag'])
 
     print('Dataset size',len(train_dataset),len(val_dataset),len(test_dataset))
 
@@ -407,7 +403,10 @@ if __name__ == "__main__":
     parser.add_argument('--test_batch_size',  type=int, default=200)
     parser.add_argument('--lr',       type=float, default=0.001)
     parser.add_argument('--mixup',    type=bool,  default=False)
-    parser.add_argument('--blur_level', type=list, default   = ['l_1','l_3','l_9','l_15','l_21','l_27','l_33','l_39','l_45','l_51','l_57','l_63'])
+    parser.add_argument('--freq_config', type=str, default='lf6_hf6_orig',
+                        choices=['lf6_hf6_orig', 'lf6_hf3', 'lf12'],
+                        help='Frequency-view experiment config')
+    parser.add_argument('--blur_level', type=list, default=None)
     parser.add_argument('--use_filter', type=bool,  default=False)
     parser.add_argument('--low_freq',   type=float, default=0.1)
     parser.add_argument('--high_freq',  type=float, default=50.0)
@@ -415,14 +414,22 @@ if __name__ == "__main__":
     parser.add_argument('--cross_subject', type=bool, default=False)
     
     args = parser.parse_args()
+    freq_cfg = get_experiment_config(args.freq_config)
+    blur_level = args.blur_level if args.blur_level is not None else freq_view_keys(args.freq_config)
+    net_name = args.net_name if args.net_name != 'Brain_Visual_Encoder_EEG' else args.freq_config
+    # keep model class Brain_Visual_Encoder_EEG; net_name only names the log folder
+    model_cls = 'Brain_Visual_Encoder_EEG'
     params = {
-        'net_name': args.net_name,
+        'net_name': model_cls,
+        'log_name': net_name,
+        'freq_config': args.freq_config,
+        'feature_tag': freq_cfg['feature_tag'],
         'epoch': args.epoch,
         'train_batch_size': args.train_batch_size,
         'test_batch_size':  args.test_batch_size,
         'lr':    args.lr,
         'mixup': args.mixup,
-        'blur_level': args.blur_level,
+        'blur_level': blur_level,
         'use_filter': args.use_filter,
         'low_freq':  args.low_freq,
         'high_freq': args.high_freq,
@@ -436,9 +443,9 @@ if __name__ == "__main__":
                         'O1', 'Oz', 'O2'],
 
         'select_period': [0,250],
-        'save_path':os.path.join(root_dir,'logs',os.path.basename(__file__),args.net_name,time.strftime('%Y-%m-%d-%H-%M')),
-        'data_path': r'.\data\things-eeg',
-        # 'data_path': "D:\\Dataset\\things-eeg",
+        'save_path':os.path.join(root_dir,'logs',os.path.basename(__file__),net_name,time.strftime('%Y-%m-%d-%H-%M')),
+        # code: /workspace/jwy/LVBP12.8  ->  data: /workspace/jwy/data/things-eeg
+        'data_path': os.path.join(os.path.dirname(root_dir), 'data', 'things-eeg'),
         'cross_subject':args.cross_subject
     }
     

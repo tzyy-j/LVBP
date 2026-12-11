@@ -445,8 +445,8 @@ if __name__ == "__main__":
 
         'select_period': [0,201],
         'save_path':os.path.join(root_dir,'logs',os.path.basename(__file__),args.net_name,time.strftime('%Y-%m-%d-%H-%M')),
-        # 'data_path': f"D:\\Dataset\\things-meg",
-        'data_path': r'.\data\things-meg',
+        # code: /workspace/jwy/LVBP12.8  ->  data: /workspace/jwy/data/things-meg
+        'data_path': os.path.join(os.path.dirname(root_dir), 'data', 'things-meg'),
         'cross_subject':args.cross_subject
     }
 
