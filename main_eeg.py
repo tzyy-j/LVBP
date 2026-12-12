@@ -403,8 +403,9 @@ if __name__ == "__main__":
     parser.add_argument('--test_batch_size',  type=int, default=200)
     parser.add_argument('--lr',       type=float, default=0.001)
     parser.add_argument('--mixup',    type=bool,  default=False)
-    parser.add_argument('--freq_config', type=str, default='lf6_hf6_orig',
-                        choices=['lf6_hf6_orig', 'lf6_hf3', 'lf12'],
+    parser.add_argument('--freq_config', type=str, default='rgb_gauss_lf12',
+                        choices=['rgb_gauss_lf12', 'rgb_disk_lf6_hf6', 'y_gauss_lf12',
+                                 'lf6_hf6_orig', 'lf6_hf3', 'lf12'],
                         help='Frequency-view experiment config')
     parser.add_argument('--blur_level', type=list, default=None)
     parser.add_argument('--use_filter', type=bool,  default=False)

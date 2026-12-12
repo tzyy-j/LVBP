@@ -1,9 +1,10 @@
-"""Offline CLIP features for frequency-view experiments.
+"""Offline CLIP features for frequency-view experiments (optimized).
+
+One image read + one freq_bank FFT pass per batch, then encode all views.
 
 Usage:
-  python preprocess/process_image.py --config lf6_hf6_orig
-  python preprocess/process_image.py --config lf6_hf3
-  python preprocess/process_image.py --config lf12
+  python preprocess/process_image.py --config rgb_gauss_lf12
+  python preprocess/process_image.py --config rgb_disk_lf6_hf6
 """
 
 import argparse
@@ -24,6 +25,15 @@ _CODE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _WORKSPACE_ROOT = os.path.dirname(_CODE_ROOT)
 OPEN_CLIP_ROOT = os.path.join(_WORKSPACE_ROOT, "pretrained", "open_clip")
 
+ALL_CONFIGS = [
+    "rgb_gauss_lf12",
+    "rgb_disk_lf6_hf6",
+    "y_gauss_lf12",
+    "lf6_hf6_orig",
+    "lf6_hf3",
+    "lf12",
+]
+
 
 def get_open_clip_weight(model_name="RN50"):
     path = os.path.join(OPEN_CLIP_ROOT, model_name, "open_clip_pytorch_model.bin")
@@ -41,6 +51,7 @@ class Make_dataset(nn.Module):
         )
         self.vlmodel.eval()
         self.freq_bank = build_bank(config_name)
+        self.view_keys = list(self.freq_bank.view_keys)
         self.to_tensor = transforms.Compose(
             [transforms.Resize((224, 224)), transforms.ToTensor()]
         )
@@ -50,24 +61,29 @@ class Make_dataset(nn.Module):
         )
 
     @torch.no_grad()
-    def encode_paths(self, base_path, image_paths, view_key, batch_size=64):
+    def encode_all_views(self, base_path, image_paths, batch_size=32):
+        """Return {view_key: {rel_path: feat}} with one FFT bank call per batch."""
         self.vlmodel.eval()
         self.freq_bank.eval()
         feat_device = next(self.vlmodel.parameters()).device
-        out = {}
-        for i in tqdm.tqdm(range(0, len(image_paths), batch_size), desc=view_key):
+        out = {k: {} for k in self.view_keys}
+
+        for i in tqdm.tqdm(range(0, len(image_paths), batch_size), desc="extract"):
             batch_paths = image_paths[i : i + batch_size]
             rgbs = []
             for rel in batch_paths:
                 img = Image.open(os.path.join(base_path, rel)).convert("RGB")
                 rgbs.append(self.to_tensor(img))
             rgb = torch.stack(rgbs, dim=0).to(feat_device)
+
+            # one FFT + all masks
             views = self.freq_bank(rgb)
-            x = self.clip_norm(views[view_key])
-            feat = self.vlmodel.encode_image(x)
-            feat = feat / feat.norm(dim=-1, keepdim=True)
-            for j, rel in enumerate(batch_paths):
-                out[rel] = feat[j].float().cpu()
+            for key in self.view_keys:
+                x = self.clip_norm(views[key])
+                feat = self.vlmodel.encode_image(x)
+                feat = feat / feat.norm(dim=-1, keepdim=True)
+                for j, rel in enumerate(batch_paths):
+                    out[key][rel] = feat[j].float().cpu()
         return out
 
 
@@ -101,8 +117,9 @@ def extract_one(config_name: str, force: bool = False):
         return tag
 
     print(f"[extract] {config_name}: {cfg['desc']}")
-    print(f"  lf_radii={list(cfg['lf_radii'])}")
-    print(f"  hf_radii={list(cfg['hf_radii'])}")
+    print(f"  mask_type={cfg['mask_type']} channel_mode={cfg['channel_mode']}")
+    print(f"  lf_params={list(cfg['lf_params'])}")
+    print(f"  hf_params={list(cfg['hf_params'])}")
     print(f"  include_orig={cfg['include_orig']}")
     keys = view_keys(config_name)
     print(f"  views({len(keys)}): {keys}")
@@ -112,11 +129,11 @@ def extract_one(config_name: str, force: bool = False):
     test_paths = collect_paths(base_path, "test")
     print(f"  train={len(train_paths)} test={len(test_paths)}")
 
-    train_feats = {k: model.encode_paths(base_path, train_paths, k) for k in keys}
+    train_feats = model.encode_all_views(base_path, train_paths)
     torch.save(train_feats, train_out)
     print(f"  saved {train_out}")
 
-    test_feats = {k: model.encode_paths(base_path, test_paths, k) for k in keys}
+    test_feats = model.encode_all_views(base_path, test_paths)
     torch.save(test_feats, test_out)
     print(f"  saved {test_out}")
     return tag
@@ -124,11 +141,7 @@ def extract_one(config_name: str, force: bool = False):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument(
-        "--config",
-        required=True,
-        choices=["lf6_hf6_orig", "lf6_hf3", "lf12"],
-    )
+    p.add_argument("--config", required=True, choices=ALL_CONFIGS)
     p.add_argument("--force", action="store_true")
     args = p.parse_args()
     extract_one(args.config, force=args.force)
