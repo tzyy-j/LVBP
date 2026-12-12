@@ -272,7 +272,13 @@ def train(params,logger):
     val_loader   = torch.utils.data.DataLoader(dataset=val_dataset, batch_size = len(val_dataset), shuffle=False)
     test_loader  = torch.utils.data.DataLoader(dataset=test_dataset, batch_size = len(test_dataset), shuffle=False)
 
-    model = models.__dict__[str(params['net_name'])](len(params['select_chs']),1024,params['select_period'][1]-params['select_period'][0]).to(device)
+    model = models.__dict__[str(params['net_name'])](
+        len(params['select_chs']),
+        1024,
+        params['select_period'][1]-params['select_period'][0],
+        fusion_mode=params.get('fusion_mode', 'static'),
+        lambda_dyn=params.get('lambda_dyn', 1.0),
+    ).to(device)
     optimizier   = torch.optim.AdamW(model.parameters(),lr = args.lr) 
 
     criterion = ClipLoss()
@@ -354,6 +360,52 @@ def train(params,logger):
     torch.save(select_model, os.path.join(params['save_path'], '{}_subject{}_select.pth'.format(params["net_name"],params['sub'])))
     torch.save(best_model, os.path.join(params['save_path'], '{}_subject{}_best.pth'.format(params["net_name"],params['sub'])))
 
+    # D2: dump fusion weights from val-selected checkpoint (for paper analysis)
+    if params.get('fusion_mode', 'static') != 'static':
+        model.load_state_dict(select_model)
+        model.eval()
+        dump_path = os.path.join(params['save_path'],
+                                 '{}_subject{}_fusion_weights.pt'.format(params["net_name"], params['sub']))
+        all_delta, all_rates_mean, all_keys = [], [], []
+        with torch.no_grad():
+            for data in test_loader:
+                img_list = torch.cat([data[k][:, None].to(device) for k in params['blur_level']], 1)
+                _, info = model.get_image_feature(img_list, return_weights=True)
+                # mean over feature dim -> B x (N+4)
+                rates_md = info['rates'].mean(dim=-1).cpu()
+                all_rates_mean.append(rates_md)
+                if info['delta'] is not None:
+                    all_delta.append(info['delta'].cpu())
+                if 'x_key' in data:
+                    all_keys.extend(list(data['x_key']))
+        rates_cat = torch.cat(all_rates_mean, 0)  # T x (N+4)
+        N = len(params['blur_level'])
+        n_def = rates_cat.shape[1] - N
+        view_keys = list(params['blur_level'])
+        lf_idx = [i for i, k in enumerate(view_keys) if str(k).startswith('lf')]
+        hf_idx = [i for i, k in enumerate(view_keys) if str(k).startswith('hf')]
+        payload = {
+            'fusion_mode': params['fusion_mode'],
+            'freq_config': params.get('freq_config'),
+            'blur_level': view_keys,
+            'rates_mean_over_dim': rates_cat,                 # T x (N+4)
+            'rates_var_across_images': rates_cat.var(dim=0),  # N+4
+            'weight_sum_lf': rates_cat[:, lf_idx].sum(dim=1) if lf_idx else None,
+            'weight_sum_hf': rates_cat[:, hf_idx].sum(dim=1) if hf_idx else None,
+            'weight_sum_default': rates_cat[:, N:].sum(dim=1),
+            'n_views': N,
+            'n_default': n_def,
+            'keys': all_keys,
+        }
+        if all_delta:
+            delta_cat = torch.cat(all_delta, 0)  # T x N x 1
+            payload['delta'] = delta_cat
+            payload['delta_mean_abs'] = delta_cat.abs().mean(dim=0).squeeze(-1)
+        # For 6LF+6HF configs the first half keys are LF; for 12LF both halves are LF —
+        # still saved under weight_sum_lf / weight_sum_hf for uniform analysis.
+        torch.save(payload, dump_path)
+        logger.info('Saved fusion weight dump: {}'.format(dump_path))
+
     if params['save_feature']:
         model.load_state_dict(best_model)
         model.eval()
@@ -407,6 +459,11 @@ if __name__ == "__main__":
                         choices=['rgb_gauss_lf12', 'rgb_disk_lf6_hf6', 'y_gauss_lf12',
                                  'lf6_hf6_orig', 'lf6_hf3', 'lf12'],
                         help='Frequency-view experiment config')
+    parser.add_argument('--fusion_mode', type=str, default='static',
+                        choices=['static', 'dyn_indep', 'dyn_ctx'],
+                        help='Image multi-view fusion: static LVBP / Dyn-indep / Dyn-ctx (D2)')
+    parser.add_argument('--lambda_dyn', type=float, default=1.0,
+                        help='Fixed scale on dynamic residual (not learnable)')
     parser.add_argument('--blur_level', type=list, default=None)
     parser.add_argument('--use_filter', type=bool,  default=False)
     parser.add_argument('--low_freq',   type=float, default=0.1)
@@ -417,13 +474,21 @@ if __name__ == "__main__":
     args = parser.parse_args()
     freq_cfg = get_experiment_config(args.freq_config)
     blur_level = args.blur_level if args.blur_level is not None else freq_view_keys(args.freq_config)
-    net_name = args.net_name if args.net_name != 'Brain_Visual_Encoder_EEG' else args.freq_config
+    # log folder: freq_config for static; freq_config_fusion_mode for D2
+    if args.net_name != 'Brain_Visual_Encoder_EEG':
+        net_name = args.net_name
+    elif args.fusion_mode == 'static':
+        net_name = args.freq_config
+    else:
+        net_name = '{}_{}'.format(args.freq_config, args.fusion_mode)
     # keep model class Brain_Visual_Encoder_EEG; net_name only names the log folder
     model_cls = 'Brain_Visual_Encoder_EEG'
     params = {
         'net_name': model_cls,
         'log_name': net_name,
         'freq_config': args.freq_config,
+        'fusion_mode': args.fusion_mode,
+        'lambda_dyn': args.lambda_dyn,
         'feature_tag': freq_cfg['feature_tag'],
         'epoch': args.epoch,
         'train_batch_size': args.train_batch_size,
@@ -457,6 +522,8 @@ if __name__ == "__main__":
         json.dump(params, outfiles, indent = 4)
 
     logger = create_logger(params['save_path'])
+    logger.info('freq_config={} fusion_mode={} lambda_dyn={} feature_tag={}'.format(
+        params['freq_config'], params['fusion_mode'], params['lambda_dyn'], params['feature_tag']))
     all_metrics = []
 
     for sub in range(1,11):
