@@ -92,7 +92,10 @@ class Brain_Visual_Encoder_EEG(nn.Module):
         self.softplus      = nn.Softplus()
 
         # D2: shared P / e / MLP for dyn_indep and dyn_ctx; only context input differs.
+        # Isolate dyn-module init RNG so later train ops match Static's post-init stream.
         if fusion_mode in ('dyn_indep', 'dyn_ctx'):
+            cpu_rng = torch.get_rng_state()
+            cuda_rngs = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
             self.freq_proj = nn.Linear(proj_dim, dyn_proj_dim)
             self.freq_embed = nn.Embedding(max_freq_views, dyn_embed_dim)
             gate_in = dyn_proj_dim + dyn_proj_dim + dyn_embed_dim  # z_i ; c ; e_i
@@ -103,6 +106,9 @@ class Brain_Visual_Encoder_EEG(nn.Module):
             )
             nn.init.zeros_(self.freq_gate[-1].weight)
             nn.init.zeros_(self.freq_gate[-1].bias)
+            torch.set_rng_state(cpu_rng)
+            if cuda_rngs is not None:
+                torch.cuda.set_rng_state_all(cuda_rngs)
 
 
     def _dynamic_delta(self, imgs):

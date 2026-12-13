@@ -474,13 +474,14 @@ if __name__ == "__main__":
     args = parser.parse_args()
     freq_cfg = get_experiment_config(args.freq_config)
     blur_level = args.blur_level if args.blur_level is not None else freq_view_keys(args.freq_config)
-    # log folder: freq_config for static; freq_config_fusion_mode for D2
+    # log folder: static -> freq_config; D2 -> freq_fusion_ldXpY (lambda in name, avoid collisions)
     if args.net_name != 'Brain_Visual_Encoder_EEG':
         net_name = args.net_name
     elif args.fusion_mode == 'static':
         net_name = args.freq_config
     else:
-        net_name = '{}_{}'.format(args.freq_config, args.fusion_mode)
+        ld_tag = str(args.lambda_dyn).replace('.', 'p')
+        net_name = '{}_{}_ld{}'.format(args.freq_config, args.fusion_mode, ld_tag)
     # keep model class Brain_Visual_Encoder_EEG; net_name only names the log folder
     model_cls = 'Brain_Visual_Encoder_EEG'
     params = {
