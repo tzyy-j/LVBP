@@ -15,7 +15,7 @@ print(root_dir)
 sys.path.append(root_dir)
 sys.path.append(os.path.join(root_dir, 'preprocess'))
 import models
-from freq_views import get_experiment_config, view_keys as freq_view_keys
+from freq_views import get_experiment_config, list_configs, view_keys as freq_view_keys, LVBP_KERNELS
 
 import tqdm
 import torch.nn.functional as F
@@ -278,7 +278,11 @@ def train(params,logger):
         params['select_period'][1]-params['select_period'][0],
         fusion_mode=params.get('fusion_mode', 'static'),
         lambda_dyn=params.get('lambda_dyn', 1.0),
+        layer_fuse=params.get('layer_fuse', 'none'),
+        max_freq_views=max(50, len(params['blur_level']) + 8),
     ).to(device)
+    if hasattr(model, 'set_view_kinds'):
+        model.set_view_kinds(params['blur_level'])
     optimizier   = torch.optim.AdamW(model.parameters(),lr = args.lr) 
 
     criterion = ClipLoss()
@@ -446,6 +450,26 @@ def train(params,logger):
     return saved_metirc
 
 
+def _resolve_multiblur_keys(data_path, feature_tag='MultiBlur_RN50'):
+    """Peek MultiBlur_*.pt top-level keys; fall back to LVBP kernel strings."""
+    pt = os.path.join(data_path, 'Image_feature', '{}_train.pt'.format(feature_tag))
+    if not os.path.isfile(pt):
+        return [str(k) for k in LVBP_KERNELS]
+    blob = torch.load(pt, weights_only=False, map_location='cpu')
+    keys = list(blob.keys())
+    # Prefer numeric / kernel-like order if present
+    preferred = [str(k) for k in LVBP_KERNELS]
+    if all(k in blob for k in preferred):
+        return preferred
+    if all(k in blob for k in LVBP_KERNELS):
+        return list(LVBP_KERNELS)
+    return keys
+
+
+def _parse_seeds(s):
+    return [int(x.strip()) for x in str(s).split(',') if x.strip()]
+
+
 if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
@@ -456,14 +480,21 @@ if __name__ == "__main__":
     parser.add_argument('--lr',       type=float, default=0.001)
     parser.add_argument('--mixup',    type=bool,  default=False)
     parser.add_argument('--freq_config', type=str, default='rgb_gauss_lf12',
-                        choices=['rgb_gauss_lf12', 'rgb_disk_lf6_hf6', 'y_gauss_lf12',
-                                 'lf6_hf6_orig', 'lf6_hf3', 'lf12'],
-                        help='Frequency-view experiment config')
+                        choices=list_configs(),
+                        help='Frequency-view experiment config (incl. multiblur)')
     parser.add_argument('--fusion_mode', type=str, default='static',
                         choices=['static', 'dyn_indep', 'dyn_ctx'],
                         help='Image multi-view fusion: static LVBP / Dyn-indep / Dyn-ctx (D2)')
     parser.add_argument('--lambda_dyn', type=float, default=1.0,
                         help='Fixed scale on dynamic residual (not learnable)')
+    parser.add_argument('--layer_fuse', type=str, default='none',
+                        choices=['none', 'concat', 'weighted', 'asym', 'asym_w'],
+                        help='Exp3: none/concat/weighted; asym=LF dim-scale L4 + HF concat; '
+                             'asym_w=LF dim-scale L4 + HF learnable L3/L4')
+    parser.add_argument('--feature_tag', type=str, default=None,
+                        help='Override feature tag (default from freq_config; L3L4 uses *_L3L4_RN50)')
+    parser.add_argument('--seeds', type=str, default='21',
+                        help='Comma-separated seeds, e.g. 21 or 21,42,2026')
     parser.add_argument('--blur_level', type=list, default=None)
     parser.add_argument('--use_filter', type=bool,  default=False)
     parser.add_argument('--low_freq',   type=float, default=0.1)
@@ -473,16 +504,39 @@ if __name__ == "__main__":
     
     args = parser.parse_args()
     freq_cfg = get_experiment_config(args.freq_config)
-    blur_level = args.blur_level if args.blur_level is not None else freq_view_keys(args.freq_config)
-    # log folder: static -> freq_config; D2 -> freq_fusion_ldXpY (lambda in name, avoid collisions)
+    data_path = os.path.join(os.path.dirname(root_dir), 'data', 'things-eeg')
+
+    feature_tag = args.feature_tag if args.feature_tag else freq_cfg['feature_tag']
+    if args.layer_fuse != 'none' and args.feature_tag is None:
+        # auto switch to L3L4 feature tag unless user overrides
+        if feature_tag.endswith('_RN50'):
+            feature_tag = feature_tag[:-5] + '_L3L4_RN50'
+        else:
+            feature_tag = feature_tag + '_L3L4'
+
+    if args.blur_level is not None:
+        blur_level = args.blur_level
+    elif freq_cfg.get('is_multiblur'):
+        blur_level = _resolve_multiblur_keys(data_path, feature_tag)
+    else:
+        blur_level = freq_view_keys(args.freq_config)
+
+    seeds = _parse_seeds(args.seeds)
+    seed_tag = 's' + '-'.join(str(s) for s in seeds)
+
+    # log folder: include fusion / lambda / layer_fuse / seed for collision-free runs
     if args.net_name != 'Brain_Visual_Encoder_EEG':
         net_name = args.net_name
-    elif args.fusion_mode == 'static':
-        net_name = args.freq_config
     else:
-        ld_tag = str(args.lambda_dyn).replace('.', 'p')
-        net_name = '{}_{}_ld{}'.format(args.freq_config, args.fusion_mode, ld_tag)
-    # keep model class Brain_Visual_Encoder_EEG; net_name only names the log folder
+        parts = [args.freq_config]
+        if args.fusion_mode != 'static':
+            ld_tag = str(args.lambda_dyn).replace('.', 'p')
+            parts.append('{}_ld{}'.format(args.fusion_mode, ld_tag))
+        if args.layer_fuse != 'none':
+            parts.append('lfuse_{}'.format(args.layer_fuse))
+        parts.append(seed_tag)
+        net_name = '_'.join(parts)
+
     model_cls = 'Brain_Visual_Encoder_EEG'
     params = {
         'net_name': model_cls,
@@ -490,7 +544,8 @@ if __name__ == "__main__":
         'freq_config': args.freq_config,
         'fusion_mode': args.fusion_mode,
         'lambda_dyn': args.lambda_dyn,
-        'feature_tag': freq_cfg['feature_tag'],
+        'layer_fuse': args.layer_fuse,
+        'feature_tag': feature_tag,
         'epoch': args.epoch,
         'train_batch_size': args.train_batch_size,
         'test_batch_size':  args.test_batch_size,
@@ -511,9 +566,9 @@ if __name__ == "__main__":
 
         'select_period': [0,250],
         'save_path':os.path.join(root_dir,'logs',os.path.basename(__file__),net_name,time.strftime('%Y-%m-%d-%H-%M')),
-        # code: /workspace/jwy/LVBP12.8  ->  data: /workspace/jwy/data/things-eeg
-        'data_path': os.path.join(os.path.dirname(root_dir), 'data', 'things-eeg'),
-        'cross_subject':args.cross_subject
+        'data_path': data_path,
+        'cross_subject':args.cross_subject,
+        'seeds': seeds,
     }
     
     if not os.path.exists(params['save_path']):
@@ -523,16 +578,18 @@ if __name__ == "__main__":
         json.dump(params, outfiles, indent = 4)
 
     logger = create_logger(params['save_path'])
-    logger.info('freq_config={} fusion_mode={} lambda_dyn={} feature_tag={}'.format(
-        params['freq_config'], params['fusion_mode'], params['lambda_dyn'], params['feature_tag']))
+    logger.info(
+        'freq_config={} fusion_mode={} lambda_dyn={} layer_fuse={} feature_tag={} seeds={} views={}'.format(
+            params['freq_config'], params['fusion_mode'], params['lambda_dyn'],
+            params['layer_fuse'], params['feature_tag'], seeds, params['blur_level']))
     all_metrics = []
 
-    for sub in range(1,11):
-        for seed in range(21,22):
-            logger.info('Training subject {} with seed {}'.format(sub,seed))
+    for seed in seeds:
+        for sub in range(1,11):
+            logger.info('Training subject {} with seed {}'.format(sub, seed))
             params['seed'] = seed
             params['sub'] = sub
-            all_metrics.append(train(params,logger))
+            all_metrics.append(train(params, logger))
 
     logger.info('===============================================================')
     logger.info('All metrics (selected by validation set)')
@@ -561,5 +618,3 @@ if __name__ == "__main__":
 
     all_metrics = pd.DataFrame(all_metrics)
     all_metrics.to_csv(os.path.join(params['save_path'],"all_metrics.csv"),index=False)
-
-

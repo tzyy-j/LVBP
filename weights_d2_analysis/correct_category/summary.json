@@ -1,0 +1,78 @@
+{
+  "exp1_category": {
+    "coarse_summary": {
+      "everyday_other": {
+        "n_images": 136,
+        "ratio_mean": 0.6621173760470223,
+        "ratio_std": 0.03419609639201655,
+        "lf_mean": 0.5276161219705554,
+        "hf_mean": 0.2691777507391046,
+        "def_mean": 0.2032061291529852
+      },
+      "animal": {
+        "n_images": 30,
+        "ratio_mean": 0.6562500715255737,
+        "ratio_std": 0.026167576438489513,
+        "lf_mean": 0.5260857254266739,
+        "hf_mean": 0.2754975954691569,
+        "def_mean": 0.19841668705145518
+      },
+      "fruit_food": {
+        "n_images": 20,
+        "ratio_mean": 0.6709778040647507,
+        "ratio_std": 0.032815943838089084,
+        "lf_mean": 0.5349279582500458,
+        "hf_mean": 0.2621436588466167,
+        "def_mean": 0.202928376942873
+      },
+      "vehicle": {
+        "n_images": 14,
+        "ratio_mean": 0.6388511061668396,
+        "ratio_std": 0.022471238963830575,
+        "lf_mean": 0.5096118875912258,
+        "hf_mean": 0.2879196320261274,
+        "def_mean": 0.20246848996196473
+      }
+    },
+    "n_concepts": 200,
+    "labeling": "keyword heuristic"
+  },
+  "exp2_correct_incorrect": {
+    "correct": {
+      "ratio": {
+        "n": 1627,
+        "mean": 0.661269762982015,
+        "std": 0.0336348422105837
+      },
+      "lf": {
+        "n": 1627,
+        "mean": 0.5276863287216179,
+        "std": 0.0286973163106223
+      },
+      "hf": {
+        "n": 1627,
+        "mean": 0.27021814848868186,
+        "std": 0.02647489100870298
+      }
+    },
+    "incorrect": {
+      "ratio": {
+        "n": 373,
+        "mean": 0.6571138450031945,
+        "std": 0.029857496481514288
+      },
+      "lf": {
+        "n": 373,
+        "mean": 0.5232419372403909,
+        "std": 0.02526227904573168
+      },
+      "hf": {
+        "n": 373,
+        "mean": 0.27298544854644796,
+        "std": 0.023656413603126918
+      }
+    },
+    "delta_ratio_correct_minus_incorrect": 0.004155917978820534,
+    "note": "Post-hoc; pooled 10 subjects x 200 images. Weights are subject-averaged image rates; hit is per subject-trial."
+  }
+}

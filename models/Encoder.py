@@ -43,13 +43,20 @@ class Brain_Visual_Encoder_EEG(nn.Module):
     def __init__(self, channels=63, proj_dim=1152, temporal_len=250,
                  fusion_mode='static', lambda_dyn=1.0,
                  dyn_proj_dim=64, dyn_embed_dim=16, dyn_hidden=32,
-                 n_default=4, max_freq_views=50):
+                 n_default=4, max_freq_views=50,
+                 layer_fuse='none'):
 
         super(Brain_Visual_Encoder_EEG, self).__init__()
 
         if fusion_mode not in ('static', 'dyn_indep', 'dyn_ctx'):
             raise ValueError(
                 "fusion_mode must be one of: static, dyn_indep, dyn_ctx; got {!r}".format(fusion_mode)
+            )
+        if layer_fuse not in ('none', 'concat', 'weighted', 'asym', 'asym_w'):
+            raise ValueError(
+                "layer_fuse must be one of: none, concat, weighted, asym, asym_w; got {!r}".format(
+                    layer_fuse
+                )
             )
 
         self.temporal_len   = temporal_len
@@ -61,6 +68,7 @@ class Brain_Visual_Encoder_EEG(nn.Module):
         self.n_default      = n_default
         self.dyn_proj_dim   = dyn_proj_dim
         self.dyn_embed_dim  = dyn_embed_dim
+        self.layer_fuse     = layer_fuse
 
         self.eeg_encoder = nn.Sequential(
             nn.Linear(self.temporal_len,self.embed_dim),
@@ -91,6 +99,29 @@ class Brain_Visual_Encoder_EEG(nn.Module):
         self.default_feature = nn.Parameter(torch.zeros([1,n_default,proj_dim]),requires_grad = True)
         self.softplus      = nn.Softplus()
 
+        # Exp3: RN50 Layer3+Layer4 -> 1024 before frequency fusion
+        # asym / asym_w: LF=L4*dim-scale; HF=concat or learnable weighted L3+L4
+        if layer_fuse == 'concat':
+            self.layer_proj = nn.Linear(proj_dim * 2, proj_dim)
+        elif layer_fuse == 'weighted':
+            self.layer_proj_l3 = nn.Linear(proj_dim, proj_dim)
+            self.layer_proj_l4 = nn.Linear(proj_dim, proj_dim)
+            self.layer_alpha = nn.Parameter(torch.zeros(2))
+        elif layer_fuse in ('asym', 'asym_w'):
+            # LF path: per-dim scale on L4 (exp(0)=1 → identity init)
+            self.lf_dim_scale = nn.Parameter(torch.zeros(1, 1, proj_dim))
+            if layer_fuse == 'asym':
+                self.hf_layer_proj = nn.Linear(proj_dim * 2, proj_dim)
+            else:
+                self.layer_proj_l3 = nn.Linear(proj_dim, proj_dim)
+                self.layer_proj_l4 = nn.Linear(proj_dim, proj_dim)
+                self.layer_alpha = nn.Parameter(torch.zeros(2))
+            # filled by set_view_kinds(); True = HF view
+            self.register_buffer('view_is_hf', torch.zeros(max_freq_views, dtype=torch.bool))
+            self._view_kinds_set = False
+        else:
+            self.layer_proj = None
+
         # D2: shared P / e / MLP for dyn_indep and dyn_ctx; only context input differs.
         # Isolate dyn-module init RNG so later train ops match Static's post-init stream.
         if fusion_mode in ('dyn_indep', 'dyn_ctx'):
@@ -110,6 +141,44 @@ class Brain_Visual_Encoder_EEG(nn.Module):
             if cuda_rngs is not None:
                 torch.cuda.set_rng_state_all(cuda_rngs)
 
+    def set_view_kinds(self, view_keys):
+        """Mark HF views for asym / asym_w (keys starting with 'hf')."""
+        if self.layer_fuse not in ('asym', 'asym_w'):
+            return
+        is_hf = torch.tensor(
+            [str(k).startswith('hf') for k in view_keys],
+            dtype=torch.bool,
+            device=self.view_is_hf.device,
+        )
+        n = is_hf.numel()
+        self.view_is_hf.zero_()
+        self.view_is_hf[:n] = is_hf
+        self._n_kind_views = n
+        self._view_kinds_set = True
+
+    def _fuse_layers(self, imgs):
+        """Map L3||L4 (B,N,2048) -> (B,N,1024) when layer_fuse != none."""
+        if self.layer_fuse == 'none':
+            return imgs
+        if self.layer_fuse == 'concat':
+            return self.layer_proj(imgs)
+        d = self.proj_dim
+        l3, l4 = imgs[..., :d], imgs[..., d:]
+        if self.layer_fuse == 'weighted':
+            w = torch.softmax(self.layer_alpha, dim=0)
+            return w[0] * self.layer_proj_l3(l3) + w[1] * self.layer_proj_l4(l4)
+        # asym / asym_w
+        if not getattr(self, '_view_kinds_set', False):
+            raise RuntimeError('layer_fuse={} requires set_view_kinds(view_keys)'.format(self.layer_fuse))
+        B, N, _ = imgs.shape
+        lf_feat = l4 * torch.exp(self.lf_dim_scale)  # B,N,D ; exp(0)=1
+        if self.layer_fuse == 'asym':
+            hf_feat = self.hf_layer_proj(imgs)
+        else:
+            w = torch.softmax(self.layer_alpha, dim=0)
+            hf_feat = w[0] * self.layer_proj_l3(l3) + w[1] * self.layer_proj_l4(l4)
+        mask = self.view_is_hf[:N].view(1, N, 1)
+        return torch.where(mask, hf_feat, lf_feat)
 
     def _dynamic_delta(self, imgs):
         """Per-view dynamic residual Delta: B x N x 1 (defaults not included)."""
@@ -126,8 +195,10 @@ class Brain_Visual_Encoder_EEG(nn.Module):
     def get_image_feature(self, imgs, return_weights=False):
         """
         imgs: B x N x D frequency-view features (N typically 12).
+        When layer_fuse != none, D=2048 (L3||L4) is first projected to proj_dim.
         Always concatenates n_default learnable default features before Softmax fusion.
         """
+        imgs = self._fuse_layers(imgs)
         B, N, D = imgs.shape
         imgs_full = torch.cat([imgs, self.default_feature.expand(B, -1, -1)], 1)
         n_full = imgs_full.shape[1]

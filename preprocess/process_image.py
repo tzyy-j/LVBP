@@ -5,6 +5,7 @@ One image read + one freq_bank FFT pass per batch, then encode all views.
 Usage:
   python preprocess/process_image.py --config rgb_gauss_lf12
   python preprocess/process_image.py --config rgb_disk_lf6_hf6
+  python preprocess/process_image.py --config rgb_disk_lf8_hf4
 """
 
 import argparse
@@ -17,7 +18,7 @@ from PIL import Image
 from torchvision import transforms
 import open_clip
 
-from freq_views import build_bank, get_experiment_config, view_keys
+from freq_views import build_bank, get_experiment_config, list_configs, view_keys
 
 device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
@@ -25,14 +26,7 @@ _CODE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _WORKSPACE_ROOT = os.path.dirname(_CODE_ROOT)
 OPEN_CLIP_ROOT = os.path.join(_WORKSPACE_ROOT, "pretrained", "open_clip")
 
-ALL_CONFIGS = [
-    "rgb_gauss_lf12",
-    "rgb_disk_lf6_hf6",
-    "y_gauss_lf12",
-    "lf6_hf6_orig",
-    "lf6_hf3",
-    "lf12",
-]
+ALL_CONFIGS = [c for c in list_configs() if c != "multiblur"]
 
 
 def get_open_clip_weight(model_name="RN50"):
@@ -104,6 +98,8 @@ def collect_paths(base_path, split):
 
 def extract_one(config_name: str, force: bool = False):
     cfg = get_experiment_config(config_name)
+    if cfg.get("is_multiblur"):
+        raise ValueError("multiblur uses existing MultiBlur_RN50_*.pt; no re-extract")
     tag = cfg["feature_tag"]
     data_root = os.path.join(_WORKSPACE_ROOT, "data", "things-eeg")
     base_path = os.path.join(data_root, "image_set")
@@ -119,7 +115,9 @@ def extract_one(config_name: str, force: bool = False):
     print(f"[extract] {config_name}: {cfg['desc']}")
     print(f"  mask_type={cfg['mask_type']} channel_mode={cfg['channel_mode']}")
     print(f"  lf_params={list(cfg['lf_params'])}")
+    print(f"  mf_params={list(cfg.get('mf_params') or ())}")
     print(f"  hf_params={list(cfg['hf_params'])}")
+    print(f"  hf_enhance_alpha={cfg.get('hf_enhance_alpha')}")
     print(f"  include_orig={cfg['include_orig']}")
     keys = view_keys(config_name)
     print(f"  views({len(keys)}): {keys}")
