@@ -39,12 +39,36 @@ class Conv2dWithAbs(nn.Conv2d):
         return super(Conv2dWithAbs, self).forward(x)
 
 
+# Exp4 window presets: list of (start_ms, end_ms) on 0–1000 ms @ 250 Hz (T=250).
+EEG_TEMPORAL_WINDOWS = {
+    # 4.2: 5 equal non-overlap
+    'win5_nonoverlap': [
+        (0, 200), (200, 400), (400, 600), (600, 800), (800, 1000),
+    ],
+    # 4.3: 6 equal-ish overlap (250 ms span, 150 ms hop)
+    'win6_equal_overlap': [
+        (0, 250), (150, 400), (300, 550), (450, 700), (600, 850), (750, 1000),
+    ],
+    # 4.4: 6 unequal overlap (your scheme)
+    'win6_unequal_overlap': [
+        (0, 200), (150, 350), (300, 500), (450, 650), (600, 800), (750, 1000),
+    ],
+}
+
+
+def _ms_to_idx(ms, temporal_len=250, duration_ms=1000):
+    return int(round(float(ms) * temporal_len / duration_ms))
+
+
 class Brain_Visual_Encoder_EEG(nn.Module):
     def __init__(self, channels=63, proj_dim=1152, temporal_len=250,
                  fusion_mode='static', lambda_dyn=1.0,
                  dyn_proj_dim=64, dyn_embed_dim=16, dyn_hidden=32,
                  n_default=4, max_freq_views=50,
-                 layer_fuse='none'):
+                 layer_fuse='none',
+                 eeg_temporal='global_mlp',
+                 eeg_pool_len=10,
+                 eeg_n_spatial=25):
 
         super(Brain_Visual_Encoder_EEG, self).__init__()
 
@@ -58,6 +82,16 @@ class Brain_Visual_Encoder_EEG(nn.Module):
                     layer_fuse
                 )
             )
+        valid_eeg = (
+            'global_mlp', 'pool50', 'mlp_to50',
+            'win5_nonoverlap', 'win6_equal_overlap', 'win6_unequal_overlap',
+            # Exp4-sup (base windows = 4.4 unequal)
+            'win6_uneq_mlp', 'win6_uneq_conv', 'win6_uneq_conv_res',
+        )
+        if eeg_temporal not in valid_eeg:
+            raise ValueError(
+                "eeg_temporal must be one of: {}; got {!r}".format(valid_eeg, eeg_temporal)
+            )
 
         self.temporal_len   = temporal_len
         self.embed_channels = channels
@@ -69,19 +103,37 @@ class Brain_Visual_Encoder_EEG(nn.Module):
         self.dyn_proj_dim   = dyn_proj_dim
         self.dyn_embed_dim  = dyn_embed_dim
         self.layer_fuse     = layer_fuse
+        self.eeg_temporal   = eeg_temporal
+        self.eeg_pool_len   = int(eeg_pool_len)
+        self.eeg_n_spatial  = int(eeg_n_spatial)
 
-        self.eeg_encoder = nn.Sequential(
-            nn.Linear(self.temporal_len,self.embed_dim),
-            nn.ELU(),
-            nn.Dropout(0.25),
-            nn.Linear(self.embed_dim,   self.embed_dim),
-            nn.ELU(),
-            nn.Dropout(0.65),
+        # Original LVBP temporal MLP (global_mlp / mlp_to50)
+        if eeg_temporal == 'mlp_to50':
+            # 4.5: 250→200→50 (compress last dim only)
+            self.eeg_encoder = nn.Sequential(
+                nn.Linear(self.temporal_len, self.embed_dim),
+                nn.ELU(),
+                nn.Dropout(0.25),
+                nn.Linear(self.embed_dim, 50),
+                nn.ELU(),
+                nn.Dropout(0.65),
+            )
+            self._global_out_len = 50
+        else:
+            self.eeg_encoder = nn.Sequential(
+                nn.Linear(self.temporal_len, self.embed_dim),
+                nn.ELU(),
+                nn.Dropout(0.25),
+                nn.Linear(self.embed_dim, self.embed_dim),
+                nn.ELU(),
+                nn.Dropout(0.65),
+            )
+            self._global_out_len = self.embed_dim
+
+        self.spatial_conv = Conv2dWithAbs(
+            1, self.eeg_n_spatial, kernel_size=(channels, 1), bias=False
         )
-
-        self.spatial_conv = Conv2dWithAbs(1,25,kernel_size=(channels,1),bias=False)
-        self.bn = nn.BatchNorm2d(25)
-    
+        self.bn = nn.BatchNorm2d(self.eeg_n_spatial)
 
         self.img_adapter = nn.Sequential(
             # nn.ELU(),
@@ -91,9 +143,66 @@ class Brain_Visual_Encoder_EEG(nn.Module):
             nn.Linear(768,proj_dim),
         )
 
+        # Resolve window list (avg-pool modes + learnable win modes)
+        win_key = None
+        if eeg_temporal in EEG_TEMPORAL_WINDOWS:
+            win_key = eeg_temporal
+        elif eeg_temporal in ('win6_uneq_mlp', 'win6_uneq_conv', 'win6_uneq_conv_res'):
+            win_key = 'win6_unequal_overlap'
+
+        if win_key is not None:
+            wins = []
+            for s_ms, e_ms in EEG_TEMPORAL_WINDOWS[win_key]:
+                s = max(0, min(temporal_len, _ms_to_idx(s_ms, temporal_len)))
+                e = max(0, min(temporal_len, _ms_to_idx(e_ms, temporal_len)))
+                if e <= s:
+                    raise ValueError('empty window {}-{} ms -> [{}, {})'.format(s_ms, e_ms, s, e))
+                wins.append((s, e))
+            self._windows = wins
+        else:
+            self._windows = None
+
+        # 4.6: per-window MLP (L → 40 → k)
+        self.win_mlps = None
+        if eeg_temporal == 'win6_uneq_mlp':
+            hidden = 40
+            self.win_mlps = nn.ModuleList([
+                nn.Sequential(
+                    nn.Linear(e - s, hidden),
+                    nn.ELU(),
+                    nn.Dropout(0.25),
+                    nn.Linear(hidden, self.eeg_pool_len),
+                    nn.ELU(),
+                    nn.Dropout(0.25),
+                )
+                for s, e in self._windows
+            ])
+
+        # 4.7 / 4.8 / 4.9: shared depthwise-ish temporal conv across windows
+        self.win_temp_conv = None
+        if eeg_temporal in ('win6_uneq_conv', 'win6_uneq_conv_res'):
+            self.win_temp_conv = nn.Sequential(
+                nn.Conv1d(self.eeg_n_spatial, self.eeg_n_spatial, kernel_size=5, padding=2),
+                nn.ELU(),
+                nn.Dropout(0.25),
+            )
+
+        # Adapter input dim depends on EEG temporal mode
+        if eeg_temporal == 'global_mlp':
+            eeg_flat_dim = self.eeg_n_spatial * self._global_out_len  # 25*200
+        elif eeg_temporal == 'mlp_to50':
+            eeg_flat_dim = self.eeg_n_spatial * 50                   # 4.5
+        elif eeg_temporal == 'pool50':
+            eeg_flat_dim = self.eeg_n_spatial * 50                   # 4.1
+        else:
+            n_win = len(self._windows)
+            eeg_flat_dim = n_win * self.eeg_n_spatial * self.eeg_pool_len
+        self.eeg_flat_dim = eeg_flat_dim
         self.eeg_adapter = nn.Sequential(
-            nn.Linear(25*self.embed_dim,proj_dim),
+            nn.Linear(eeg_flat_dim, proj_dim),
         )
+        # last spatiotemporal tensor before flatten (for Exp8+); None in global_mlp
+        self._last_spatiotemporal = None
 
         self.learned_scale = nn.Parameter(torch.rand([1,50,proj_dim]),requires_grad = True)
         self.default_feature = nn.Parameter(torch.zeros([1,n_default,proj_dim]),requires_grad = True)
@@ -227,14 +336,82 @@ class Brain_Visual_Encoder_EEG(nn.Module):
         return img
 
 
+    def encode_spatiotemporal(self, x):
+        """
+        Shared spatial front-end + temporal path.
+        Returns:
+          global_mlp / mlp_to50: (B, m, 1, Tout)
+          pool50:                (B, 1, m, 50)
+          win*:                  (B, n, m, k)
+        """
+        # x: (B, C, T)
+        h = self.spatial_conv(x[:, None])  # (B, m, 1, T)
+        h = self.bn(h)
+
+        if self.eeg_temporal in ('global_mlp', 'mlp_to50'):
+            self._last_spatiotemporal = None
+            return self.eeg_encoder(h)  # (B, m, 1, Tout)
+
+        # (B, m, T)
+        h = h.squeeze(2)
+        k = self.eeg_pool_len
+
+        if self.eeg_temporal == 'pool50':
+            pooled = F.adaptive_avg_pool1d(h, 50)  # (B, m, 50)
+            st = pooled.unsqueeze(1)               # (B, 1, m, 50)
+            self._last_spatiotemporal = st
+            return st
+
+        # ---- windowed modes (avg / mlp / conv / conv+res) ----
+        parts = []
+        for i, (s, e) in enumerate(self._windows):
+            seg = h[:, :, s:e]  # (B, m, L)
+
+            if self.eeg_temporal in (
+                'win5_nonoverlap', 'win6_equal_overlap', 'win6_unequal_overlap'
+            ):
+                parts.append(F.adaptive_avg_pool1d(seg, k))
+
+            elif self.eeg_temporal == 'win6_uneq_mlp':
+                # (B, m, L) -> MLP on last dim -> (B, m, k)
+                parts.append(self.win_mlps[i](seg))
+
+            elif self.eeg_temporal == 'win6_uneq_conv':
+                y = self.win_temp_conv(seg)
+                parts.append(F.adaptive_avg_pool1d(y, k))
+
+            elif self.eeg_temporal == 'win6_uneq_conv_res':
+                # F = Pool(X) + Pool(g_conv(X))
+                y = self.win_temp_conv(seg)
+                parts.append(
+                    F.adaptive_avg_pool1d(seg, k) + F.adaptive_avg_pool1d(y, k)
+                )
+            else:
+                raise RuntimeError('unhandled eeg_temporal={}'.format(self.eeg_temporal))
+
+        st = torch.stack(parts, dim=1)  # (B, n, m, k)
+        self._last_spatiotemporal = st
+        return st
+
     def forward(self, x):
-        x = self.spatial_conv(x[:,None])
-        x = self.bn(x)
+        feat = self.encode_spatiotemporal(x)
+        return self.eeg_adapter(feat.reshape(feat.shape[0], -1))
 
-        x = self.eeg_encoder(x)
-        x = self.eeg_adapter(x.flatten(1))
-
-        return x
+    def encode_for_reconstruction(self, x):
+        """
+        Reconstruction interface (Exp recon):
+          global_feature Z_E: (B, 1024) after EEG Adapter
+          temporal_feature F_E: (B, n, m, k) before Flatten (windowed modes only)
+        Retrieval forward() remains unchanged.
+        """
+        feat = self.encode_spatiotemporal(x)
+        if self.eeg_temporal in ('global_mlp', 'mlp_to50'):
+            # (B, m, 1, Tout) — no explicit window matrix; expose as (B, 1, m, Tout)
+            f_e = feat.squeeze(2).unsqueeze(1)
+        else:
+            f_e = feat  # (B, n, m, k)
+        z_e = self.eeg_adapter(feat.reshape(feat.shape[0], -1))
+        return z_e, f_e
 
     
 class Brain_Visual_Encoder_MEG(nn.Module):

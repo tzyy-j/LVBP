@@ -1,0 +1,84 @@
+"""SDXL-Turbo + IP-Adapter ViT-H. Empty text only (no caption).
+
+Uses stock diffusers __call__ + ip_adapter_image_embeds.
+Embed shape MUST stay (B, 1, 1024) — a bare (1024,) breaks ImageProjection
+(LayerNorm expects 2048 after reshape; you get the [1024,4,2] crash).
+"""
+
+from __future__ import annotations
+
+import torch
+from diffusers import DiffusionPipeline
+
+
+def _as_ip_adapter_embeds(image_embeds: torch.Tensor, device, dtype) -> torch.Tensor:
+    """Force (B, num_images=1, 1024) for diffusers IP-Adapter."""
+    emb = image_embeds.detach().to(device=device, dtype=dtype)
+    if emb.ndim == 1:
+        # (1024,) -> (1, 1, 1024)
+        emb = emb.view(1, 1, -1)
+    elif emb.ndim == 2:
+        # (B, 1024) -> (B, 1, 1024)
+        if emb.shape[-1] != 1024:
+            raise ValueError("expected last dim 1024, got {}".format(tuple(emb.shape)))
+        emb = emb.unsqueeze(1)
+    elif emb.ndim == 3:
+        if emb.shape[-1] != 1024:
+            raise ValueError("expected last dim 1024, got {}".format(tuple(emb.shape)))
+    else:
+        raise ValueError("bad image_embeds shape {}".format(tuple(emb.shape)))
+    return emb.contiguous()
+
+
+class Generator4Embeds:
+    def __init__(
+        self,
+        num_inference_steps: int = 4,
+        device: str = "cuda",
+        sdxl_path: str = "stabilityai/sdxl-turbo",
+        ip_adapter_repo: str = "h94/IP-Adapter",
+        ip_adapter_subfolder: str = "sdxl_models",
+        ip_adapter_weight: str = "ip-adapter_sdxl_vit-h.safetensors",
+        ip_adapter_scale: float = 1.0,
+    ) -> None:
+        self.num_inference_steps = num_inference_steps
+        self.dtype = torch.float16
+        self.device = device
+
+        pipe = DiffusionPipeline.from_pretrained(
+            sdxl_path,
+            torch_dtype=torch.float16,
+            variant="fp16",
+        )
+        pipe.to(device)
+
+        # We already have CLIP ViT-H embeds from prior — do not load image encoder
+        pipe.load_ip_adapter(
+            ip_adapter_repo,
+            subfolder=ip_adapter_subfolder,
+            weight_name=ip_adapter_weight,
+            image_encoder_folder=None,
+        )
+        pipe.set_ip_adapter_scale(ip_adapter_scale)
+
+        # VAE slicing is OK (does not wipe IP-Adapter attn processors).
+        # Do NOT enable_attention_slicing — that resets processors and breaks IP-Adapter.
+        try:
+            pipe.enable_vae_slicing()
+        except Exception:
+            pass
+
+        self.pipe = pipe
+
+    @torch.no_grad()
+    def generate(self, image_embeds, text_prompt: str = "", generator=None):
+        emb = _as_ip_adapter_embeds(image_embeds, self.device, self.dtype)
+        # list length = number of IP-Adapters loaded (we load 1)
+        out = self.pipe(
+            prompt="" if not text_prompt else text_prompt,
+            ip_adapter_image_embeds=[emb],
+            num_inference_steps=self.num_inference_steps,
+            guidance_scale=0.0,
+            generator=generator,
+        )
+        return out.images[0]

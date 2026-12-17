@@ -1,0 +1,10 @@
+# Reconstruction Stage4+ metrics (install once in conda LVBP)
+diffusers>=0.27
+accelerate
+safetensors
+scikit-image
+pandas
+scipy
+openai-clip
+# open_clip-torch already used elsewhere; keep if present
+# torch / torchvision assumed already installed in LVBP

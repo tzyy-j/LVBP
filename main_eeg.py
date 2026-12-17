@@ -280,6 +280,8 @@ def train(params,logger):
         lambda_dyn=params.get('lambda_dyn', 1.0),
         layer_fuse=params.get('layer_fuse', 'none'),
         max_freq_views=max(50, len(params['blur_level']) + 8),
+        eeg_temporal=params.get('eeg_temporal', 'global_mlp'),
+        eeg_pool_len=params.get('eeg_pool_len', 10),
     ).to(device)
     if hasattr(model, 'set_view_kinds'):
         model.set_view_kinds(params['blur_level'])
@@ -495,6 +497,14 @@ if __name__ == "__main__":
                         help='Override feature tag (default from freq_config; L3L4 uses *_L3L4_RN50)')
     parser.add_argument('--seeds', type=str, default='21',
                         help='Comma-separated seeds, e.g. 21 or 21,42,2026')
+    parser.add_argument('--eeg_temporal', type=str, default='global_mlp',
+                        choices=['global_mlp', 'pool50', 'mlp_to50',
+                                 'win5_nonoverlap', 'win6_equal_overlap', 'win6_unequal_overlap',
+                                 'win6_uneq_mlp', 'win6_uneq_conv', 'win6_uneq_conv_res'],
+                        help='Exp4/4-sup EEG temporal path. Default global_mlp=⑨ original. '
+                             'pool50=4.1; mlp_to50=4.5; win6_uneq_*=4.6–4.9 on 4.4 windows')
+    parser.add_argument('--eeg_pool_len', type=int, default=10,
+                        help='Per-window output length k (avg-pool / MLP / conv modes)')
     parser.add_argument('--blur_level', type=list, default=None)
     parser.add_argument('--use_filter', type=bool,  default=False)
     parser.add_argument('--low_freq',   type=float, default=0.1)
@@ -524,7 +534,7 @@ if __name__ == "__main__":
     seeds = _parse_seeds(args.seeds)
     seed_tag = 's' + '-'.join(str(s) for s in seeds)
 
-    # log folder: include fusion / lambda / layer_fuse / seed for collision-free runs
+    # log folder: include fusion / lambda / layer_fuse / eeg_temporal / seed
     if args.net_name != 'Brain_Visual_Encoder_EEG':
         net_name = args.net_name
     else:
@@ -534,6 +544,10 @@ if __name__ == "__main__":
             parts.append('{}_ld{}'.format(args.fusion_mode, ld_tag))
         if args.layer_fuse != 'none':
             parts.append('lfuse_{}'.format(args.layer_fuse))
+        if args.eeg_temporal != 'global_mlp':
+            parts.append('eeg_{}'.format(args.eeg_temporal))
+            if args.eeg_temporal not in ('pool50', 'mlp_to50'):
+                parts.append('k{}'.format(args.eeg_pool_len))
         parts.append(seed_tag)
         net_name = '_'.join(parts)
 
@@ -545,6 +559,8 @@ if __name__ == "__main__":
         'fusion_mode': args.fusion_mode,
         'lambda_dyn': args.lambda_dyn,
         'layer_fuse': args.layer_fuse,
+        'eeg_temporal': args.eeg_temporal,
+        'eeg_pool_len': args.eeg_pool_len,
         'feature_tag': feature_tag,
         'epoch': args.epoch,
         'train_batch_size': args.train_batch_size,
@@ -579,9 +595,11 @@ if __name__ == "__main__":
 
     logger = create_logger(params['save_path'])
     logger.info(
-        'freq_config={} fusion_mode={} lambda_dyn={} layer_fuse={} feature_tag={} seeds={} views={}'.format(
+        'freq_config={} fusion_mode={} lambda_dyn={} layer_fuse={} eeg_temporal={} '
+        'eeg_pool_len={} feature_tag={} seeds={} views={}'.format(
             params['freq_config'], params['fusion_mode'], params['lambda_dyn'],
-            params['layer_fuse'], params['feature_tag'], seeds, params['blur_level']))
+            params['layer_fuse'], params['eeg_temporal'], params['eeg_pool_len'],
+            params['feature_tag'], seeds, params['blur_level']))
     all_metrics = []
 
     for seed in seeds:
