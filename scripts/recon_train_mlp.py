@@ -28,14 +28,7 @@ SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, SCRIPTS)
 
-from recon_common import (
-    build_group_split,
-    concept_from_image_id,
-    load_split_manifest,
-    normalize_image_id,
-    save_split_manifest,
-    semantic_report,
-)
+from recon_common import normalize_image_id, semantic_report_per_subject
 from recon_train_prior import gather_split, ensure_split_manifest
 
 
@@ -133,6 +126,8 @@ def main():
         generator=torch.Generator().manual_seed(args.seed),
     )
     val_z_e, val_z_i = z_e[val_idx], z_i[val_idx]
+    val_subs = subjects[val_idx].tolist()
+    val_imgs = [image_ids[i] for i in val_idx]
 
     model = MLPMapper().to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
@@ -156,7 +151,7 @@ def main():
         model.eval()
         with torch.no_grad():
             pred_v = model(val_z_e.to(device)).cpu()
-            sem = semantic_report(pred_v, val_z_i, seed=0)
+            sem = semantic_report_per_subject(pred_v, val_z_i, val_subs, val_imgs, seed=0)
         logger.info(
             "epoch={} train_loss={:.4f} val_cos={:.4f} 2way={:.4f} top1={:.4f} top5={:.4f}".format(
                 epoch, train_loss, sem["cos_mean"], sem["two_way"], sem["top1"], sem["top5"]

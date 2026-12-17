@@ -192,6 +192,22 @@ class TemporalAttentionScheduler(nn.Module):
         self.W_k = nn.Linear(token_dim, token_dim)
         self.W_v = nn.Linear(token_dim, token_dim)
         self.W_o = nn.Linear(token_dim, out_dim)
+        # R5.7: set once before a sampling trajectory; reused across all diffusion steps
+        self._content_shuffle_perm = None
+
+    def set_content_shuffle_perm(self, perm: Optional[torch.Tensor] = None, seed: Optional[int] = None):
+        """Fix token-content permutation for one full prior sampling run (R5.7)."""
+        if perm is not None:
+            self._content_shuffle_perm = perm.long().view(-1)
+            return
+        if seed is None:
+            seed = 0
+        g = torch.Generator()
+        g.manual_seed(int(seed))
+        self._content_shuffle_perm = torch.randperm(self.n_tokens, generator=g)
+
+    def clear_content_shuffle_perm(self):
+        self._content_shuffle_perm = None
 
     def encode_tokens(self, f_e: torch.Tensor) -> torch.Tensor:
         # f_e: B, n, m, k  -> H: B,60,128
@@ -215,10 +231,14 @@ class TemporalAttentionScheduler(nn.Module):
         """
         h = self.encode_tokens(f_e)  # B,60,128
         if shuffle_token_content:
-            # shuffle content along token dim with a fixed perm (same for batch)
-            perm = torch.randperm(self.n_tokens, device=h.device)
-            # re-encode without PE then add PE in original order... simpler:
-            # shuffle H after removing PE is hard; instead shuffle raw tokens before PE
+            # Must reuse one perm for the whole denoising trajectory (set_content_shuffle_perm).
+            perm = self._content_shuffle_perm
+            if perm is None:
+                raise RuntimeError(
+                    "shuffle_token_content=True but no fixed perm; "
+                    "call temporal.set_content_shuffle_perm(seed=...) once before sampling"
+                )
+            perm = perm.to(device=h.device)
             B, n, m, k = f_e.shape
             tokens = f_e.permute(0, 1, 3, 2).reshape(B, self.n_tokens, m)
             tokens = tokens[:, perm, :]

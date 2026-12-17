@@ -34,7 +34,8 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, SCRIPTS)
 
 from models.recon_prior import PriorWithEEGCondition, normalize_mode
-from recon_common import load_checkpoint_meta
+from recon_common import get_scheduler, load_checkpoint_meta, semantic_report_per_subject
+from recon_generate_sdxl import sample_prior_one
 
 
 def create_logger(path):
@@ -94,10 +95,13 @@ def load_prior(ckpt_path: str, device):
     return model, meta
 
 
-def get_scheduler():
-    from diffusers.schedulers import DDPMScheduler
-
-    return DDPMScheduler(num_train_timesteps=1000)
+def scheduler_from_meta(meta: dict):
+    return get_scheduler(
+        num_train_timesteps=int(meta.get("num_train_timesteps", 1000)),
+        prediction_type=meta.get("prediction_type", "epsilon"),
+        clip_sample=bool(meta.get("clip_sample", True)),
+        allow_simple=False,
+    )
 
 
 def gather_test(eeg_test, img_emb, subjects, max_images=0):
@@ -130,100 +134,73 @@ def gather_test(eeg_test, img_emb, subjects, max_images=0):
     )
 
 
+def _shuffle_within_subjects(z_e, f_e, subjects, shuffle_seed: int):
+    """Permute EEG within each subject only (keeps subject blocks aligned to targets)."""
+    from collections import defaultdict
+
+    by = defaultdict(list)
+    for i, s in enumerate(subjects):
+        by[int(s)].append(i)
+    order = list(range(len(subjects)))
+    g = torch.Generator().manual_seed(shuffle_seed)
+    for s in sorted(by.keys()):
+        idx = by[s]
+        if len(idx) < 2:
+            continue
+        perm_local = torch.randperm(len(idx), generator=g).tolist()
+        shuffled = [idx[j] for j in perm_local]
+        for pos, src in zip(idx, shuffled):
+            order[pos] = src
+    perm = torch.tensor(order, dtype=torch.long)
+    return z_e[perm], f_e[perm], perm
+
+
 @torch.no_grad()
-def sample_prior_embeds(
-    model,
-    z_e,
-    f_e,
-    scheduler,
-    num_inference_steps=50,
-    guidance_scale=2.0,
-    generator=None,
-    force_gamma_zero=False,
-):
-    device = z_e.device
-    model.eval()
-    N = z_e.shape[0]
-
-    gamma_backup = None
-    if force_gamma_zero and model.gamma is not None:
-        gamma_backup = model.gamma.data.clone()
-        model.gamma.data.zero_()
-
-    try:
-        from diffusers.pipelines.stable_diffusion_xl.pipeline_stable_diffusion_xl import (
-            retrieve_timesteps,
-        )
-
-        timesteps, _ = retrieve_timesteps(scheduler, num_inference_steps, device, None)
-    except Exception:
-        scheduler.set_timesteps(num_inference_steps, device=device)
-        timesteps = scheduler.timesteps
-
-    h_t = torch.randn(
-        N, model.embed_dim, generator=generator, device=device, dtype=z_e.dtype
-    )
-    for t_val in timesteps:
-        t = torch.ones(N, dtype=torch.long, device=device) * int(t_val)
-        if guidance_scale == 0:
-            noise_pred = model(h_t, t, z_e, f_e, drop_cond=True)
-        else:
-            noise_pred_cond = model(h_t, t, z_e, f_e, drop_cond=False)
-            noise_pred_uncond = model(h_t, t, z_e, f_e, drop_cond=True)
-            noise_pred = noise_pred_uncond + guidance_scale * (
-                noise_pred_cond - noise_pred_uncond
-            )
-        h_t = scheduler.step(
-            noise_pred, int(t_val), h_t, generator=generator
-        ).prev_sample
-
-    if gamma_backup is not None:
-        model.gamma.data.copy_(gamma_backup)
-    return h_t
-
-
 def batch_sample(
     model,
     z_e,
     f_e,
     scheduler,
-    batch_size,
+    batch_size,  # API compat; sampling is per-sample for noise parity
     steps,
     guidance,
     seed,
     device,
+    image_embed_scale=1.0,
     force_gamma_zero=False,
+    force_static_query=False,
     shuffle_eeg=False,
     shuffle_seed=12345,
+    subjects=None,
     desc="sample",
 ):
-    """If shuffle_eeg: permute EEG globally with shuffle_seed; keep sampling seed fixed
-    so noise trajectory matches the unshuffled run (fair EEG-ablation).
-    """
+    """Per-sample sampling via recon_generate_sdxl.sample_prior_one (scale-aware)."""
     z_use, f_use = z_e, f_e
     if shuffle_eeg:
-        perm = torch.randperm(
-            z_e.shape[0], generator=torch.Generator().manual_seed(shuffle_seed)
-        )
-        z_use = z_e[perm]
-        f_use = f_e[perm]
+        if subjects is None:
+            raise ValueError("shuffle_eeg requires subjects for within-subject shuffle")
+        z_use, f_use, _ = _shuffle_within_subjects(z_e, f_e, subjects, shuffle_seed)
+
     gen = torch.Generator(device=device)
     gen.manual_seed(seed)
     outs = []
-    for start in tqdm.tqdm(range(0, z_use.shape[0], batch_size), desc=desc):
-        end = min(start + batch_size, z_use.shape[0])
-        h = sample_prior_embeds(
+    for i in tqdm.tqdm(range(z_use.shape[0]), desc=desc):
+        z_b = z_use[i : i + 1].to(device)
+        f_b = f_use[i : i + 1].to(device) if f_use is not None else None
+        h_u, _ = sample_prior_one(
             model,
-            z_use[start:end].to(device),
-            f_use[start:end].to(device) if f_use is not None else None,
+            z_b,
+            f_b,
             scheduler,
+            image_embed_scale,
             num_inference_steps=steps,
             guidance_scale=guidance,
             generator=gen,
             force_gamma_zero=force_gamma_zero,
+            force_static_query=force_static_query,
         )
-        outs.append(h.cpu())
-    return torch.cat(outs, 0)
+        outs.append(h_u.cpu())
+    return torch.stack(outs, 0)
 
 
 def cosine_stats(pred, target):
@@ -326,7 +303,7 @@ def diagnose_r32_attn(model, z_e, f_e, device, n_samples=64, seed=0, steps=50):
     idx = torch.randperm(z_e.shape[0], generator=torch.Generator().manual_seed(seed))[:n]
     fb = f_e[idx].to(device)
 
-    scheduler = get_scheduler()
+    scheduler = get_scheduler(allow_simple=True)  # only for timestep list
     try:
         from diffusers.pipelines.stable_diffusion_xl.pipeline_stable_diffusion_xl import (
             retrieve_timesteps,
@@ -491,7 +468,17 @@ def main():
     logger.info("R1 meta %s", meta_r1)
     logger.info("R2 meta %s", meta_r2)
 
-    scheduler = get_scheduler()
+    # Use R2 meta for shared schedule when both exist; fall back to R1
+    sched_meta = meta_r2 if meta_r2 else meta_r1
+    scale_r1 = float(meta_r1.get("image_embed_scale", 1.0))
+    scale_r2 = float(meta_r2.get("image_embed_scale", 1.0))
+    scheduler = scheduler_from_meta(sched_meta)
+    logger.info(
+        "diagnose schedule clip_sample=%s scale_r1=%s scale_r2=%s",
+        sched_meta.get("clip_sample"),
+        scale_r1,
+        scale_r2,
+    )
 
     # ---- R3.1 ----
     if "r31" not in skip:
@@ -560,30 +547,16 @@ def main():
     # ---- R3.3 R1/R2 predicted embeds vs Z_I ----
     pred_cache = {}
     if "r33" not in skip or "r34" not in skip or "r35" not in skip:
-        logger.info("=== R3.3 sample R1 / R2 priors ===")
+        logger.info("=== R3.3 sample R1 / R2 priors (scale-aware) ===")
         h_r1 = batch_sample(
-            model_r1,
-            z_e,
-            f_e,
-            scheduler,
-            args.batch_size,
-            args.prior_steps,
-            args.prior_guidance,
-            args.seed,
-            device,
-            desc="r1",
+            model_r1, z_e, f_e, scheduler_from_meta(meta_r1), args.batch_size,
+            args.prior_steps, args.prior_guidance, args.seed, device,
+            image_embed_scale=scale_r1, subjects=subs, desc="r1",
         )
         h_r2 = batch_sample(
-            model_r2,
-            z_e,
-            f_e,
-            scheduler,
-            args.batch_size,
-            args.prior_steps,
-            args.prior_guidance,
-            args.seed,
-            device,
-            desc="r2",
+            model_r2, z_e, f_e, scheduler_from_meta(meta_r2), args.batch_size,
+            args.prior_steps, args.prior_guidance, args.seed, device,
+            image_embed_scale=scale_r2, subjects=subs, desc="r2",
         )
         pred_cache["r1"] = h_r1
         pred_cache["r2"] = h_r2
@@ -592,15 +565,16 @@ def main():
 
         if "r33" not in skip:
             report["r33"] = {
-                "r1_cos": cosine_stats(h_r1, z_i),
-                "r2_cos": cosine_stats(h_r2, z_i),
-                "r1_2way": two_way_ident(h_r1, z_i),
-                "r2_2way": two_way_ident(h_r2, z_i),
-                "gt_self_cos": cosine_stats(z_i, z_i),  # should be 1.0
+                "r1": semantic_report_per_subject(h_r1, z_i, subs, keys, seed=0),
+                "r2": semantic_report_per_subject(h_r2, z_i, subs, keys, seed=0),
+                "r1_cos_global": cosine_stats(h_r1, z_i),
+                "r2_cos_global": cosine_stats(h_r2, z_i),
                 "pred_norm": {
                     "r1_||h||_mean": float(h_r1.float().norm(dim=-1).mean()),
                     "r2_||h||_mean": float(h_r2.float().norm(dim=-1).mean()),
                     "z_i_|| ||_mean": float(z_i.float().norm(dim=-1).mean()),
+                    "scale_r1": scale_r1,
+                    "scale_r2": scale_r2,
                 },
             }
             logger.info("R3.3 %s", json.dumps(report["r33"], indent=2))
@@ -609,16 +583,9 @@ def main():
     if "r34" not in skip:
         logger.info("=== R3.4 R2 with gamma=0 ===")
         h_g0 = batch_sample(
-            model_r2,
-            z_e,
-            f_e,
-            scheduler,
-            args.batch_size,
-            args.prior_steps,
-            args.prior_guidance,
-            args.seed,
-            device,
-            force_gamma_zero=True,
+            model_r2, z_e, f_e, scheduler_from_meta(meta_r2), args.batch_size,
+            args.prior_steps, args.prior_guidance, args.seed, device,
+            image_embed_scale=scale_r2, force_gamma_zero=True, subjects=subs,
             desc="r2_gamma0",
         )
         torch.save(
@@ -627,8 +594,7 @@ def main():
         )
         base = pred_cache.get("r2")
         report["r34"] = {
-            "r2_gamma0_cos": cosine_stats(h_g0, z_i),
-            "r2_gamma0_2way": two_way_ident(h_g0, z_i),
+            "r2_gamma0": semantic_report_per_subject(h_g0, z_i, subs, keys, seed=0),
         }
         if base is not None:
             report["r34"]["cos(r2, r2_gamma0)"] = cosine_stats(base, h_g0)
@@ -637,36 +603,23 @@ def main():
             )
         logger.info("R3.4 %s", json.dumps(report["r34"], indent=2))
 
-    # ---- R3.5 shuffle EEG (same prior seed as R3.3 → same noise; EEG globally permuted) ----
+    # ---- R3.5 within-subject shuffle EEG (same prior seed → same noise) ----
     if "r35" not in skip:
-        logger.info("=== R3.5 shuffle EEG condition (seed=%d, shuffle_seed=%d) ===", args.seed, args.seed + 999)
+        logger.info(
+            "=== R3.5 within-subject shuffle EEG (seed=%d, shuffle_seed=%d) ===",
+            args.seed, args.seed + 999,
+        )
         h_sh_r1 = batch_sample(
-            model_r1,
-            z_e,
-            f_e,
-            scheduler,
-            args.batch_size,
-            args.prior_steps,
-            args.prior_guidance,
-            args.seed,
-            device,
-            shuffle_eeg=True,
-            shuffle_seed=args.seed + 999,
-            desc="r1_shuffle",
+            model_r1, z_e, f_e, scheduler_from_meta(meta_r1), args.batch_size,
+            args.prior_steps, args.prior_guidance, args.seed, device,
+            image_embed_scale=scale_r1, shuffle_eeg=True,
+            shuffle_seed=args.seed + 999, subjects=subs, desc="r1_shuffle",
         )
         h_sh_r2 = batch_sample(
-            model_r2,
-            z_e,
-            f_e,
-            scheduler,
-            args.batch_size,
-            args.prior_steps,
-            args.prior_guidance,
-            args.seed,
-            device,
-            shuffle_eeg=True,
-            shuffle_seed=args.seed + 999,
-            desc="r2_shuffle",
+            model_r2, z_e, f_e, scheduler_from_meta(meta_r2), args.batch_size,
+            args.prior_steps, args.prior_guidance, args.seed, device,
+            image_embed_scale=scale_r2, shuffle_eeg=True,
+            shuffle_seed=args.seed + 999, subjects=subs, desc="r2_shuffle",
         )
         torch.save(
             {"h": h_sh_r1, "keys": keys, "subjects": subs},
@@ -677,23 +630,21 @@ def main():
             os.path.join(out_dir, "pred_r2_shuffle.pt"),
         )
         report["r35"] = {
-            "note": "EEG globally shuffled; sampling seed identical to R3.3",
-            "r1_shuffle_cos": cosine_stats(h_sh_r1, z_i),
-            "r2_shuffle_cos": cosine_stats(h_sh_r2, z_i),
-            "r1_shuffle_2way": two_way_ident(h_sh_r1, z_i),
-            "r2_shuffle_2way": two_way_ident(h_sh_r2, z_i),
+            "note": "EEG shuffled within each subject; sampling seed identical to R3.3",
+            "r1_shuffle": semantic_report_per_subject(h_sh_r1, z_i, subs, keys, seed=0),
+            "r2_shuffle": semantic_report_per_subject(h_sh_r2, z_i, subs, keys, seed=0),
         }
         if "r1" in pred_cache:
-            m = report.get("r33", {}).get("r1_cos", {}).get("mean")
-            s = report["r35"]["r1_shuffle_cos"]["mean"]
+            m = report.get("r33", {}).get("r1", {}).get("cos_mean")
+            s = report["r35"]["r1_shuffle"]["cos_mean"]
             report["r35"]["r1_drop_vs_matched"] = {
                 "matched_cos_mean": m,
                 "shuffled_cos_mean": s,
                 "delta": None if m is None else float(s - m),
             }
         if "r2" in pred_cache:
-            m = report.get("r33", {}).get("r2_cos", {}).get("mean")
-            s = report["r35"]["r2_shuffle_cos"]["mean"]
+            m = report.get("r33", {}).get("r2", {}).get("cos_mean")
+            s = report["r35"]["r2_shuffle"]["cos_mean"]
             report["r35"]["r2_drop_vs_matched"] = {
                 "matched_cos_mean": m,
                 "shuffled_cos_mean": s,

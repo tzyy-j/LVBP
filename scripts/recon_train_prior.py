@@ -37,12 +37,14 @@ from models.recon_prior import PRIOR_MODES, PriorWithEEGCondition, normalize_mod
 from recon_common import (
     build_group_split,
     concept_from_image_id,
+    data_fingerprint,
     get_scheduler,
     load_split_manifest,
     normalize_image_id,
     pack_checkpoint,
     save_split_manifest,
-    semantic_report,
+    semantic_report_per_subject,
+    validate_split_manifest,
 )
 
 
@@ -139,9 +141,12 @@ def ensure_split_manifest(
     group_by,
     logger,
 ):
+    fp = data_fingerprint(image_ids, concepts, subjects)
     if split_path and os.path.isfile(split_path):
         man = load_split_manifest(split_path)
-        logger.info("loaded split_manifest %s", split_path)
+        validate_split_manifest(man, image_ids, concepts, subjects)
+        logger.info("loaded+validated split_manifest %s sha256=%s", split_path, fp)
+        man["_path"] = split_path
         return man
 
     if group_by == "concept":
@@ -169,6 +174,10 @@ def ensure_split_manifest(
         "train_indices": tr_idx,
         "val_indices": val_idx,
         "n_samples": len(image_ids),
+        "data_sha256": fp,
+        "ordered_image_ids": [normalize_image_id(x) for x in image_ids],
+        "ordered_concepts": list(concepts),
+        "ordered_subjects": [int(x) for x in subjects],
         "image_id_overlap": 0,
         "concept_overlap": 0,
         "train_image_ids": sorted(tr_imgs),
@@ -179,12 +188,13 @@ def ensure_split_manifest(
     out = split_path or os.path.join(ROOT, "logs", "recon_cache", "split_manifest.json")
     save_split_manifest(out, man)
     logger.info(
-        "wrote split_manifest %s train=%d val=%d groups_train=%d groups_val=%d",
+        "wrote split_manifest %s train=%d val=%d groups_train=%d groups_val=%d sha256=%s",
         out,
         len(tr_idx),
         len(val_idx),
         meta["n_train_groups"],
         meta["n_val_groups"],
+        fp,
     )
     man["_path"] = out
     return man
@@ -342,21 +352,6 @@ def main():
 
     tr_idx = man["train_indices"]
     val_idx = man["val_indices"]
-    # If manifest from different N, rebuild
-    if max(tr_idx + val_idx) >= z_e.shape[0] or len(tr_idx) + len(val_idx) != z_e.shape[0]:
-        logger.warning("split_manifest size mismatch; rebuilding")
-        man = ensure_split_manifest(
-            None,
-            image_ids,
-            concepts,
-            subjects.tolist(),
-            args.val_ratio,
-            args.seed,
-            args.group_by,
-            logger,
-        )
-        tr_idx, val_idx = man["train_indices"], man["val_indices"]
-        save_split_manifest(args.split_manifest, man)
 
     # Fixed validation noise (shared across epochs & models via seed)
     g_val = torch.Generator().manual_seed(args.seed + 7919)
@@ -404,14 +399,18 @@ def main():
     best_cos = -float("inf")
     history = []
 
-    # semantic eval tensors (val)
+    # semantic eval tensors (val) — keep subject/image_id for per-subject protocol
     z_e_val = z_e[val_idx]
     f_e_val = f_e[val_idx]
     z_i_val = z_i[val_idx]
+    sub_val = subjects[val_idx]
+    img_val = [image_ids[i] for i in val_idx]
     if args.max_semantic_val > 0 and args.max_semantic_val < len(val_idx):
         z_e_val = z_e_val[: args.max_semantic_val]
         f_e_val = f_e_val[: args.max_semantic_val]
         z_i_val = z_i_val[: args.max_semantic_val]
+        sub_val = sub_val[: args.max_semantic_val]
+        img_val = img_val[: args.max_semantic_val]
 
     for epoch in range(args.epochs):
         model.train()
@@ -449,7 +448,7 @@ def main():
                 noisy = noise_sched.add_noise(z_i_b, noise, t)
                 pred = model(noisy, t, z_e_b, f_e_b, drop_cond=False)
                 v_sum += F.mse_loss(pred, noise, reduction="sum").item()
-                v_n += B
+                v_n += noise.numel()
         val_loss = v_sum / max(v_n, 1)
         gamma = float(model.gamma.detach().cpu()) if model.gamma is not None else 0.0
 
@@ -487,17 +486,20 @@ def main():
                 )
                 hs.append(h_u.cpu())
             h_all = torch.cat(hs, 0)
-            sem = semantic_report(h_all, z_i_val, seed=0)
+            sem = semantic_report_per_subject(
+                h_all, z_i_val, sub_val.tolist(), img_val, seed=0
+            )
             row["val_cos"] = sem["cos_mean"]
             row["val_two_way"] = sem["two_way"]
             row["val_top1"] = sem["top1"]
             row["val_top5"] = sem["top5"]
             row["pred_norm_mean"] = sem["pred_norm_mean"]
+            row["semantic_protocol"] = sem.get("protocol")
             logger.info(
                 "epoch={} train_mse={:.6f} val_mse={:.6f} val_cos={:.4f} "
-                "2way={:.4f} top1={:.4f} top5={:.4f} gamma={:.4f}".format(
+                "2way={:.4f} top1={:.4f} top5={:.4f} gamma={:.4f} [{}]".format(
                     epoch, train_loss, val_loss, sem["cos_mean"], sem["two_way"],
-                    sem["top1"], sem["top5"], gamma,
+                    sem["top1"], sem["top5"], gamma, sem.get("protocol"),
                 )
             )
             if sem["cos_mean"] > best_cos:

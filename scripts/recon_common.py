@@ -135,15 +135,26 @@ class SimpleDDPM:
         return type("O", (), {"prev_sample": prev})()
 
 
-def get_scheduler(num_train_timesteps=1000, prediction_type="epsilon", clip_sample=False):
+def get_scheduler(
+    num_train_timesteps=1000,
+    prediction_type="epsilon",
+    clip_sample=False,
+    allow_simple: bool = False,
+):
+    """Formal Exp-R4/R5 must use diffusers DDPMScheduler (allow_simple=False)."""
     sched = build_ddpm_scheduler(num_train_timesteps, prediction_type, clip_sample)
-    if sched is None:
-        return SimpleDDPM(
-            num_train_timesteps=num_train_timesteps,
-            prediction_type=prediction_type,
-            clip_sample=clip_sample,
+    if sched is not None:
+        return sched
+    if not allow_simple:
+        raise RuntimeError(
+            "diffusers.DDPMScheduler unavailable; install diffusers for formal experiments. "
+            "Pass allow_simple=True only for offline unit tests."
         )
-    return sched
+    return SimpleDDPM(
+        num_train_timesteps=num_train_timesteps,
+        prediction_type=prediction_type,
+        clip_sample=clip_sample,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -183,6 +194,21 @@ def build_group_split(
     return tr_idx, val_idx, meta
 
 
+def data_fingerprint(
+    image_ids: Sequence[str],
+    concepts: Sequence[str],
+    subjects: Sequence[int],
+) -> str:
+    """SHA256 over ordered (subject, image_id, concept) rows."""
+    lines = []
+    for i in range(len(image_ids)):
+        lines.append(
+            "{}\t{}\t{}".format(int(subjects[i]), normalize_image_id(image_ids[i]), concepts[i])
+        )
+    blob = "\n".join(lines).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
 def save_split_manifest(path: str, payload: dict):
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
@@ -192,6 +218,52 @@ def save_split_manifest(path: str, payload: dict):
 def load_split_manifest(path: str) -> dict:
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
+
+
+def validate_split_manifest(
+    man: dict,
+    image_ids: Sequence[str],
+    concepts: Sequence[str],
+    subjects: Sequence[int],
+) -> None:
+    """Hard-fail if cached manifest does not match current data identity/order."""
+    n = len(image_ids)
+    if man.get("n_samples") != n:
+        raise RuntimeError(
+            "split_manifest n_samples={} != current n={}. "
+            "Do not reuse; create a new manifest path.".format(man.get("n_samples"), n)
+        )
+    fp = data_fingerprint(image_ids, concepts, subjects)
+    man_fp = man.get("data_sha256")
+    if man_fp is None:
+        # legacy manifest: rebuild fingerprint from stored ordered lists if present
+        stored_ids = man.get("ordered_image_ids")
+        stored_cons = man.get("ordered_concepts")
+        stored_subs = man.get("ordered_subjects")
+        if stored_ids is None or stored_cons is None or stored_subs is None:
+            raise RuntimeError(
+                "split_manifest missing data_sha256 / ordered_* identity fields. "
+                "Refuse to reuse; delete or move the file and create a fresh shared manifest."
+            )
+        if list(stored_ids) != [normalize_image_id(x) for x in image_ids]:
+            raise RuntimeError("split_manifest ordered_image_ids mismatch with current data")
+        if list(stored_cons) != list(concepts):
+            raise RuntimeError("split_manifest ordered_concepts mismatch with current data")
+        if [int(x) for x in stored_subs] != [int(x) for x in subjects]:
+            raise RuntimeError("split_manifest ordered_subjects mismatch with current data")
+    elif man_fp != fp:
+        raise RuntimeError(
+            "split_manifest data_sha256 mismatch.\n  manifest={}\n  current={}\n"
+            "Refuse to reuse or auto-rebuild shared split.".format(man_fp, fp)
+        )
+    tr = man.get("train_indices") or []
+    va = man.get("val_indices") or []
+    if len(tr) + len(va) != n:
+        raise RuntimeError("split_manifest train+val length != n_samples")
+    if max(tr + va) >= n or min(tr + va) < 0:
+        raise RuntimeError("split_manifest index out of range")
+    if set(tr) & set(va):
+        raise RuntimeError("split_manifest train/val index overlap")
 
 
 # ---------------------------------------------------------------------------
@@ -224,7 +296,10 @@ def two_way_ident_torch(pred: torch.Tensor, target: torch.Tensor, seed: int = 0)
 
 
 def retrieval_topk(pred: torch.Tensor, target: torch.Tensor, ks=(1, 5)) -> Dict[str, float]:
-    """Retrieve true target among all targets by cosine (pred_i vs all targets)."""
+    """Retrieve true target among all targets by cosine (pred_i vs all targets).
+
+    Index-based; only safe when each target row is a unique image (no duplicate IDs).
+    """
     p = F.normalize(pred.float(), dim=-1)
     t = F.normalize(target.float(), dim=-1)
     sim = p @ t.T  # N,N
@@ -240,7 +315,70 @@ def retrieval_topk(pred: torch.Tensor, target: torch.Tensor, ks=(1, 5)) -> Dict[
     return out
 
 
+def _unique_gallery(image_ids: Sequence[str], embeds: torch.Tensor):
+    """First occurrence per image_id → gallery embeds and id→gallery index."""
+    gal_ids, gal_emb, id2g = [], [], {}
+    for i, iid in enumerate(image_ids):
+        iid = normalize_image_id(iid)
+        if iid in id2g:
+            continue
+        id2g[iid] = len(gal_ids)
+        gal_ids.append(iid)
+        gal_emb.append(embeds[i])
+    return gal_ids, torch.stack(gal_emb, 0), id2g
+
+
+def retrieval_topk_by_image_id(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    image_ids: Sequence[str],
+    ks=(1, 5),
+) -> Dict[str, float]:
+    """Top-k against a deduplicated image_id gallery (within one subject)."""
+    _, gal, id2g = _unique_gallery(image_ids, target)
+    p = F.normalize(pred.float(), dim=-1)
+    g = F.normalize(gal.float(), dim=-1)
+    sim = p @ g.T  # N, G
+    ranks = sim.argsort(dim=-1, descending=True)
+    n = pred.shape[0]
+    out = {}
+    for k in ks:
+        hit = 0
+        for i in range(n):
+            true_g = id2g[normalize_image_id(image_ids[i])]
+            hit += int(true_g in ranks[i, :k].tolist())
+        out["top{}".format(k)] = hit / max(n, 1)
+    return out
+
+
+def two_way_by_image_id(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    image_ids: Sequence[str],
+    seed: int = 0,
+) -> float:
+    """2-way vs deduplicated gallery: pos = own image_id, neg = other gallery image."""
+    _, gal, id2g = _unique_gallery(image_ids, target)
+    if gal.shape[0] < 2:
+        return float("nan")
+    p = F.normalize(pred.float(), dim=-1)
+    g = F.normalize(gal.float(), dim=-1)
+    sim = p @ g.T
+    gen = torch.Generator().manual_seed(seed)
+    n_g = gal.shape[0]
+    correct = 0
+    n = pred.shape[0]
+    for i in range(n):
+        pos = id2g[normalize_image_id(image_ids[i])]
+        j = torch.randint(0, n_g - 1, (1,), generator=gen).item()
+        if j >= pos:
+            j += 1
+        correct += int(sim[i, pos] > sim[i, j])
+    return correct / max(n, 1)
+
+
 def semantic_report(pred: torch.Tensor, target: torch.Tensor, seed: int = 0) -> dict:
+    """Legacy pooled report (index-based). Prefer semantic_report_per_subject for val."""
     cos = cosine_per_sample(pred, target)
     rep = {
         "cos_mean": float(cos.mean()),
@@ -253,6 +391,64 @@ def semantic_report(pred: torch.Tensor, target: torch.Tensor, seed: int = 0) -> 
     }
     rep.update(retrieval_topk(pred, target, ks=(1, 5)))
     return rep
+
+
+def semantic_report_per_subject(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    subjects: Sequence[int],
+    image_ids: Sequence[str],
+    seed: int = 0,
+) -> dict:
+    """Per-subject 2-way / Top-k with image_id-deduped galleries; global cos kept.
+
+    Never uses another subject's copy of the same image as a negative/candidate.
+    """
+    from collections import defaultdict
+
+    cos = cosine_per_sample(pred, target)
+    by = defaultdict(list)
+    for i, s in enumerate(subjects):
+        by[int(s)].append(i)
+
+    tw, t1, t5, ns = [], [], [], []
+    per = {}
+    for s in sorted(by.keys()):
+        idx = by[s]
+        p = pred[idx]
+        t = target[idx]
+        ids = [image_ids[i] for i in idx]
+        r = {
+            "cos_mean": float(cosine_per_sample(p, t).mean()),
+            "two_way": two_way_by_image_id(p, t, ids, seed=seed + int(s)),
+            **retrieval_topk_by_image_id(p, t, ids, ks=(1, 5)),
+            "n": len(idx),
+            "n_unique_images": len(set(normalize_image_id(x) for x in ids)),
+        }
+        per[str(s)] = r
+        tw.append(r["two_way"])
+        t1.append(r["top1"])
+        t5.append(r["top5"])
+        ns.append(r["n"])
+
+    def _mean(xs):
+        xs = [x for x in xs if x == x]  # drop nan
+        return float(sum(xs) / max(len(xs), 1))
+
+    return {
+        "cos_mean": float(cos.mean()),
+        "cos_std": float(cos.std()) if cos.numel() > 1 else 0.0,
+        "cos_median": float(cos.median()),
+        "two_way": _mean(tw),
+        "top1": _mean(t1),
+        "top5": _mean(t5),
+        "n": int(pred.shape[0]),
+        "n_subjects": len(by),
+        "pred_norm_mean": float(pred.float().norm(dim=-1).mean()),
+        "target_norm_mean": float(target.float().norm(dim=-1).mean()),
+        "per_subject": per,
+        "protocol": "per_subject_image_id_dedup",
+    }
 
 
 # ---------------------------------------------------------------------------

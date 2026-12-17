@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
-# Stage4: prior → IP-Adapter + SDXL-Turbo (empty text prompt) → MindEye metrics.
-# Default mode=r2. Set MODE=r1 for baseline.
+# Stage4: prior → IP-Adapter + SDXL-Turbo (empty text) → per-subject MindEye metrics.
+#
+# Exp-R4/R5: ALWAYS pass an explicit checkpoint (prefer prior_best_semantic.pth).
+#   PRIOR_CKPT=logs/recon_exp4/<ts>/R4.4/prior_best_semantic.pth \
+#     bash scripts/run_recon_sdxl.sh
+#
+# Legacy auto-pick of logs/recon_${MODE}/*/prior_best.pth is DISABLED by default
+# (set ALLOW_LEGACY_PRIOR=1 to re-enable for old R1/R2 only).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -11,28 +17,22 @@ if [ -f /opt/conda/etc/profile.d/conda.sh ]; then
   conda activate LVBP || true
 fi
 
-MODE="${MODE:-r2}"
+MODE="${MODE:-r1}"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 LOGDIR="$ROOT/logs/recon_sdxl_${MODE}"
-FEATDIR="$ROOT/logs/recon_cache/features"
+FEATDIR="${FEATURE_DIR:-$ROOT/logs/recon_cache/features}"
 mkdir -p "$LOGDIR"
 STAMP="$(date +%Y-%m-%d-%H-%M)"
-OUT="$LOGDIR/$STAMP"
+OUT="${OUT_DIR:-$LOGDIR/$STAMP}"
 mkdir -p "$OUT"
 
 echo "running" > "$LOGDIR/STATUS.txt"
-echo "CURRENT=sdxl_${MODE}" > "$LOGDIR/STATUS.txt"
 SUMMARY="$LOGDIR/SUMMARY.txt"
 
-# optional local weights (offline-friendly)
-# export SDXL_TURBO_PATH=/path/to/sdxl-turbo
-# export IP_ADAPTER_PATH=/path/to/IP-Adapter
-
 echo "=== recon SDXL mode=$MODE start $(date -Is) GPU=$CUDA_VISIBLE_DEVICES ===" | tee "$SUMMARY"
-echo "text_prompt=ALWAYS empty (no caption into IP-Adapter)" | tee -a "$SUMMARY"
+echo "text_prompt=ALWAYS empty" | tee -a "$SUMMARY"
 echo "out=$OUT" | tee -a "$SUMMARY"
 
-# Fail fast on missing deps (one install command) unless SKIP_DEP_CHECK=1
 if [ "${SKIP_DEP_CHECK:-0}" != "1" ]; then
   if ! python -c "import diffusers,skimage,pandas,scipy" 2>/dev/null; then
     echo "Missing recon deps — installing requirements-recon.txt ..." | tee -a "$SUMMARY"
@@ -40,14 +40,35 @@ if [ "${SKIP_DEP_CHECK:-0}" != "1" ]; then
   fi
 fi
 
-# find prior
-PRIOR="$(ls -t "$ROOT"/logs/recon_${MODE}/*/prior_best.pth 2>/dev/null | head -n 1 || true)"
+PRIOR="${PRIOR_CKPT:-}"
 if [ -z "$PRIOR" ]; then
-  echo "ERROR: no prior_best.pth under logs/recon_${MODE}/" | tee -a "$SUMMARY"
+  if [ "${ALLOW_LEGACY_PRIOR:-0}" = "1" ]; then
+    PRIOR="$(ls -t "$ROOT"/logs/recon_${MODE}/*/prior_best_semantic.pth \
+                  "$ROOT"/logs/recon_${MODE}/*/prior_best.pth 2>/dev/null | head -n 1 || true)"
+    echo "WARNING: ALLOW_LEGACY_PRIOR=1 auto-selected $PRIOR" | tee -a "$SUMMARY"
+  else
+    echo "ERROR: set PRIOR_CKPT=.../prior_best_semantic.pth (Exp-R4/R5 require explicit ckpt)." | tee -a "$SUMMARY"
+    echo "Example:" | tee -a "$SUMMARY"
+    echo "  PRIOR_CKPT=logs/recon_exp4/<ts>/R4.4/prior_best_semantic.pth bash scripts/run_recon_sdxl.sh" | tee -a "$SUMMARY"
+    echo "failed" > "$LOGDIR/STATUS.txt"
+    exit 1
+  fi
+fi
+if [ ! -f "$PRIOR" ]; then
+  echo "ERROR: PRIOR_CKPT not found: $PRIOR" | tee -a "$SUMMARY"
   echo "failed" > "$LOGDIR/STATUS.txt"
   exit 1
 fi
 echo "prior=$PRIOR" | tee -a "$SUMMARY"
+
+# Record sampling config for audit
+python - <<PY | tee -a "$SUMMARY"
+import torch, json
+p=r"""$PRIOR"""
+b=torch.load(p, map_location="cpu", weights_only=False)
+keys=["mode","image_embed_scale","clip_sample","prediction_type","epoch","val_cos","val_mse","seed","num_train_timesteps"]
+print("checkpoint_meta:", {k:b.get(k) for k in keys if k in b or k in ("mode",)})
+PY
 
 SDXL_ARGS=(
   --mode "$MODE"
@@ -61,35 +82,25 @@ SDXL_ARGS=(
   --sdxl_steps "${SDXL_STEPS:-4}"
   --seed "${SEED:-42}"
 )
-if [ -n "${MAX_IMAGES:-}" ]; then
-  SDXL_ARGS+=(--max_images "$MAX_IMAGES")
-fi
-if [ -n "${SDXL_TURBO_PATH:-}" ]; then
-  SDXL_ARGS+=(--sdxl_path "$SDXL_TURBO_PATH")
-fi
-if [ -n "${IP_ADAPTER_PATH:-}" ]; then
-  SDXL_ARGS+=(--ip_adapter_repo "$IP_ADAPTER_PATH")
-fi
-# Resume SDXL-only from a previous phase1 dir, e.g.:
-#   EMBEDS_DIR=logs/recon_sdxl_r2/2026-12-16-12-39
-if [ -n "${EMBEDS_DIR:-}" ]; then
-  SDXL_ARGS+=(--embeds_dir "$EMBEDS_DIR")
-fi
+if [ -n "${MAX_IMAGES:-}" ]; then SDXL_ARGS+=(--max_images "$MAX_IMAGES"); fi
+if [ -n "${SDXL_TURBO_PATH:-}" ]; then SDXL_ARGS+=(--sdxl_path "$SDXL_TURBO_PATH"); fi
+if [ -n "${IP_ADAPTER_PATH:-}" ]; then SDXL_ARGS+=(--ip_adapter_repo "$IP_ADAPTER_PATH"); fi
+if [ -n "${EMBEDS_DIR:-}" ]; then SDXL_ARGS+=(--embeds_dir "$EMBEDS_DIR"); fi
+if [ "${USE_GT_CLIP:-0}" = "1" ]; then SDXL_ARGS+=(--use_gt_clip); fi
+
+echo "SDXL_ARGS=${SDXL_ARGS[*]}" | tee -a "$SUMMARY"
 
 python scripts/recon_generate_sdxl.py "${SDXL_ARGS[@]}" \
   2>&1 | tee "$LOGDIR/generate_${MODE}.log" | tee -a "$OUT/generate.log"
 
-echo "----- metrics -----" | tee -a "$SUMMARY"
-python scripts/recon_eval_metrics.py \
-  --recon_pt "$OUT/all_brain_recons.pt" \
-  --gt_pt "$OUT/all_images.pt" \
-  --out_dir "$OUT" \
-  2>&1 | tee "$LOGDIR/metrics_${MODE}.log" | tee -a "$OUT/metrics_run.log"
+echo "----- metrics (per-subject) -----" | tee -a "$SUMMARY"
+OUT="$OUT" bash scripts/run_recon_metrics_only.sh 2>&1 | tee -a "$SUMMARY"
 
-if [ -f "$OUT/metrics.csv" ]; then
+if [ -f "$OUT/metrics_summary.csv" ]; then
+  cat "$OUT/metrics_summary.csv" | tee -a "$SUMMARY"
+elif [ -f "$OUT/metrics.csv" ]; then
   cat "$OUT/metrics.csv" | tee -a "$SUMMARY"
 fi
 
 echo "=== SDXL $MODE DONE $(date -Is) ===" | tee -a "$SUMMARY"
 echo "done" > "$LOGDIR/STATUS.txt"
-echo "View: MODE=$MODE bash scripts/show_recon_sdxl.sh" | tee -a "$SUMMARY"

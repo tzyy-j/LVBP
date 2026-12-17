@@ -95,6 +95,9 @@ def sample_prior_one(
     num_inference_steps=50,
     guidance_scale=2.0,
     generator=None,
+    force_gamma_zero=False,
+    force_static_query=False,
+    shuffle_token_content=False,
 ):
     """Single-sample prior draw with dedicated generator (batch-size invariant)."""
     device = z_e.device
@@ -109,16 +112,21 @@ def sample_prior_one(
         scheduler.set_timesteps(num_inference_steps, device=device)
         timesteps = scheduler.timesteps
 
+    fwd_kw = dict(
+        force_gamma_zero=force_gamma_zero,
+        force_static_query=force_static_query,
+        shuffle_token_content=shuffle_token_content,
+    )
     h_t = torch.randn(
         1, model.embed_dim, generator=generator, device=device, dtype=z_e.dtype
     )
     for t_val in timesteps:
         t = torch.ones(1, dtype=torch.long, device=device) * int(t_val)
         if guidance_scale == 0:
-            noise_pred = model(h_t, t, z_e, f_e, drop_cond=True)
+            noise_pred = model(h_t, t, z_e, f_e, drop_cond=True, **fwd_kw)
         else:
-            cond = model(h_t, t, z_e, f_e, drop_cond=False)
-            uncond = model(h_t, t, z_e, f_e, drop_cond=True)
+            cond = model(h_t, t, z_e, f_e, drop_cond=False, **fwd_kw)
+            uncond = model(h_t, t, z_e, f_e, drop_cond=True, **fwd_kw)
             noise_pred = uncond + guidance_scale * (cond - uncond)
         # per-step noise from the same generator for reproducibility
         var_noise = torch.randn(
