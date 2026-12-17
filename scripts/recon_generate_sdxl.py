@@ -206,13 +206,19 @@ def main():
         default=None,
         help="If set, skip phase1 and load prior_embeds_sub*.pt from this dir",
     )
+    p.add_argument(
+        "--use_gt_clip",
+        action="store_true",
+        help="R3.6 upper bound: skip prior; feed GT OpenCLIP embeds from image_clip_vit_h.pt",
+    )
     args = p.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    mode_tag = "gt_clip" if args.use_gt_clip else args.mode
     out_dir = args.out_dir or os.path.join(
         ROOT,
         "logs",
-        "recon_sdxl_{}".format(args.mode),
+        "recon_sdxl_{}".format(mode_tag),
         time.strftime("%Y-%m-%d-%H-%M"),
     )
     os.makedirs(out_dir, exist_ok=True)
@@ -229,7 +235,41 @@ def main():
 
     sampled = []  # list of (sub, keys, h_cpu)
 
-    if args.embeds_dir:
+    if args.use_gt_clip:
+        # -------- R3.6: GT CLIP embeds (no prior) --------
+        logger.info("use_gt_clip: load image_clip_vit_h.pt (skip prior)")
+        write_progress(out_dir, "phase1_gt_clip")
+        eeg_test = torch.load(
+            os.path.join(args.feature_dir, "eeg_test.pt"), weights_only=False
+        )
+        img_emb = torch.load(
+            os.path.join(args.feature_dir, "image_clip_vit_h.pt"), weights_only=False
+        )
+        subjects = parse_subjects(args.subjects)
+        work_items = build_work_items(eeg_test, subjects, args.pool, args.max_images)
+        miss = 0
+        for sub, keys, _z, _f in work_items:
+            hs = []
+            ok_keys = []
+            for k in keys:
+                if k not in img_emb:
+                    miss += 1
+                    continue
+                hs.append(img_emb[k])
+                ok_keys.append(k)
+            if not hs:
+                continue
+            h_all = torch.stack(hs, 0)
+            torch.save(
+                {"keys": ok_keys, "h": h_all, "subject": sub, "source": "gt_clip"},
+                os.path.join(out_dir, "prior_embeds_sub{}.pt".format(sub)),
+            )
+            sampled.append((sub, ok_keys, h_all))
+            logger.info("gt_clip subject=%s n=%d", sub, len(ok_keys))
+        if miss:
+            logger.warning("gt_clip missing embeds: %d", miss)
+        write_progress(out_dir, "phase1_gt_clip_done")
+    elif args.embeds_dir:
         # -------- Resume phase1 embeds --------
         emb_dir = args.embeds_dir
         logger.info("resume embeds from %s", emb_dir)

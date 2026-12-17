@@ -177,7 +177,9 @@ class TemporalAttentionScheduler(nn.Module):
         self.W_v = nn.Linear(token_dim, token_dim)
         self.W_o = nn.Linear(token_dim, out_dim)
 
-    def forward(self, t: torch.Tensor, f_e: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, t: torch.Tensor, f_e: torch.Tensor, return_attn: bool = False
+    ):
         # f_e: B, n, m, k  with m=25, k=10, n=6
         B, n, m, k = f_e.shape
         assert n == self.n_win and m == self.n_spatial and k == self.pool_len
@@ -192,7 +194,10 @@ class TemporalAttentionScheduler(nn.Module):
         scale = self.token_dim ** -0.5
         attn = torch.softmax((q @ keys.transpose(-1, -2)) * scale, dim=-1)  # B,1,60
         r = attn @ vals  # B,1,128
-        return self.W_o(r.squeeze(1))  # B,1024
+        z_t = self.W_o(r.squeeze(1))  # B,1024
+        if return_attn:
+            return z_t, attn.squeeze(1)  # B,1024 ; B,60
+        return z_t
 
 
 class PriorWithEEGCondition(nn.Module):
