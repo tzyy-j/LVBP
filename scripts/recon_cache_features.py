@@ -93,20 +93,35 @@ def build_model(device):
     return model
 
 
-def extract_eeg_for_subject(model, eeg, keys, device, batch_size=64):
+def _concept_from_key(key: str) -> str:
+    import re
+
+    parts = str(key).replace("\\", "/").split("/")
+    folder = parts[-2] if len(parts) >= 2 else parts[-1]
+    m = re.match(r"^\d+_(.+)$", folder)
+    return m.group(1) if m else folder
+
+
+def extract_eeg_for_subject(model, eeg, keys, device, batch_size=64, subject=None):
     model.eval()
-    z_list, f_list = [], []
+    z_list, f_list, z_raw_norms = [], [], []
     with torch.no_grad():
         for i in range(0, len(eeg), batch_size):
             xb = eeg[i : i + batch_size].to(device)
             z_e, f_e = model.encode_for_reconstruction(xb)
+            z_raw_norms.append(z_e.norm(dim=-1).cpu())
             z_e = z_e / z_e.norm(dim=-1, keepdim=True).clamp_min(1e-6)
             z_list.append(z_e.cpu())
             f_list.append(f_e.cpu())
+    keys_norm = [str(k).replace("\\", "/") for k in keys]
     return {
         "z_e": torch.cat(z_list, 0),
         "f_e": torch.cat(f_list, 0),
-        "keys": keys,
+        "keys": keys_norm,
+        "image_ids": keys_norm,
+        "concepts": [_concept_from_key(k) for k in keys_norm],
+        "subject_ids": [int(subject)] * len(keys_norm) if subject is not None else None,
+        "z_e_raw_norm": torch.cat(z_raw_norms, 0),
     }
 
 
@@ -148,9 +163,12 @@ def extract_image_embeds(model, preprocess, image_root: str, keys, device, batch
                 continue
             x = torch.stack(imgs, 0).to(device)
             feat = model.encode_image(x)
-            feat = feat / feat.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+            raw_norms = feat.norm(dim=-1)
+            feat = feat / raw_norms.clamp_min(1e-6).unsqueeze(-1)
             for j, k in enumerate(ok_keys):
-                out[k] = feat[j].float().cpu()
+                kid = str(k).replace("\\", "/")
+                out[kid] = feat[j].float().cpu()
+                out[kid + "::__raw_norm__"] = float(raw_norms[j].cpu())
     return out
 
 
@@ -195,8 +213,14 @@ def main():
 
         tr_eeg, tr_keys = load_eeg_split(data_path, sub, "train")
         te_eeg, te_keys = load_eeg_split(data_path, sub, "test")
-        eeg_train[sub] = extract_eeg_for_subject(model, tr_eeg, tr_keys, device, args.batch_size)
-        eeg_test[sub] = extract_eeg_for_subject(model, te_eeg, te_keys, device, args.batch_size)
+        eeg_train[sub] = extract_eeg_for_subject(
+            model, tr_eeg, tr_keys, device, args.batch_size, subject=sub
+        )
+        eeg_train[sub]["ckpt"] = ckpt
+        eeg_test[sub] = extract_eeg_for_subject(
+            model, te_eeg, te_keys, device, args.batch_size, subject=sub
+        )
+        eeg_test[sub]["ckpt"] = ckpt
         all_keys.extend(tr_keys)
         all_keys.extend(te_keys)
         print(
@@ -217,15 +241,24 @@ def main():
 
     print("extract CLIP ViT-H/14 image embeds ...")
     clip_model, preprocess = get_open_clip_vit_h(os.path.dirname(ROOT), device)
-    img_emb = extract_image_embeds(
+    img_raw = extract_image_embeds(
         clip_model, preprocess, image_root, all_keys, device
     )
+    # split norms into sidecar; keep image_clip_vit_h.pt as pure {path: tensor}
+    img_emb, img_norms = {}, {}
+    for k, v in img_raw.items():
+        if k.endswith("::__raw_norm__"):
+            img_norms[k.replace("::__raw_norm__", "")] = v
+        else:
+            img_emb[k] = v
     img_out = os.path.join(out_dir, "image_clip_vit_h.pt")
     torch.save(img_emb, img_out)
+    torch.save(img_norms, os.path.join(out_dir, "image_clip_vit_h_raw_norms.pt"))
     print("saved", img_out, "n_images=", len(img_emb))
 
     meta = {
         "run_dir": run_dir,
+        "eeg_ckpt_root": run_dir,
         "eeg_temporal": "win6_uneq_conv",
         "freq_config": "rgb_disk_lf10_hf6",
         "fusion_mode": "dyn_ctx",
@@ -233,8 +266,15 @@ def main():
         "windows": EEG_TEMPORAL_WINDOWS["win6_unequal_overlap"],
         "image_encoder": "open_clip ViT-H-14 (IP-Adapter SDXL vit-h compatible, 1024-d)",
         "n_train_imgs": len(img_emb),
+        "note": "z_e and image embeds are L2-normalized; raw norms stored separately",
     }
     torch.save(meta, os.path.join(out_dir, "meta.pt"))
+    import json
+
+    meta_json = {k: v for k, v in meta.items() if k != "windows"}
+    meta_json["windows"] = [list(w) for w in meta["windows"]]
+    with open(os.path.join(out_dir, "meta.json"), "w", encoding="utf-8") as f:
+        json.dump(meta_json, f, indent=2)
     print("DONE cache ->", out_dir)
 
 

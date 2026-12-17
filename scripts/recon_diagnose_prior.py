@@ -33,7 +33,8 @@ SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, SCRIPTS)
 
-from models.recon_prior import PriorWithEEGCondition
+from models.recon_prior import PriorWithEEGCondition, normalize_mode
+from recon_common import load_checkpoint_meta
 
 
 def create_logger(path):
@@ -75,17 +76,21 @@ def find_latest_prior(mode: str) -> str:
 
 def load_prior(ckpt_path: str, device):
     blob = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    mode = blob.get("mode", "r1")
+    meta = load_checkpoint_meta(blob)
+    mode = normalize_mode(blob.get("mode", meta.get("mode", "r1")))
     model = PriorWithEEGCondition(mode=mode).to(device)
     model.load_state_dict(blob["model"], strict=True)
     model.eval()
-    meta = {
+    meta.update({
         "ckpt": ckpt_path,
         "mode": mode,
         "epoch": blob.get("epoch"),
         "val_mse": blob.get("val_mse"),
+        "val_cos": blob.get("val_cos"),
         "gamma": float(model.gamma.detach().cpu()) if model.gamma is not None else None,
-    }
+    })
+    if meta.get("_compat_warning"):
+        print("WARNING:", meta["_compat_warning"])
     return model, meta
 
 

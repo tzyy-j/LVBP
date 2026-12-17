@@ -1,17 +1,12 @@
-"""Stage4: EEG → diffusion prior → IP-Adapter + SDXL-Turbo images.
+"""Stage4: EEG → diffusion prior / MLP / GT-CLIP → IP-Adapter + SDXL-Turbo.
 
-From EEG_Image_decode (custom_pipeline.Generator4Embeds + diffusion_prior.Pipe.generate).
-ALWAYS empty text_prompt (no caption into IP-Adapter / SDXL).
-
-Two phases (VRAM-friendly):
-  1) sample CLIP embeds with prior, free prior
-  2) load SDXL+IP-Adapter, decode images
+ALWAYS empty text_prompt. Prior RNG and SDXL RNG are fully separated; per-sample
+seeds are stable hashes of (base_seed, subject_id, image_id).
 
 Usage:
-  python scripts/recon_generate_sdxl.py --mode r2 \\
-    --prior_ckpt logs/recon_r2/<ts>/prior_best.pth \\
-    --feature_dir logs/recon_cache/features \\
-    --out_dir logs/recon_sdxl_r2/<ts>
+  python scripts/recon_generate_sdxl.py --mode r1 \\
+    --prior_ckpt logs/.../prior_best_semantic.pth \\
+    --out_dir logs/recon_sdxl_r1/<ts>
 """
 
 from __future__ import annotations
@@ -22,8 +17,10 @@ import logging
 import os
 import sys
 import time
+import warnings
 
 import torch
+import torch.nn.functional as F
 import tqdm
 from PIL import Image
 from torchvision import transforms
@@ -33,7 +30,15 @@ SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, SCRIPTS)
 
-from models.recon_prior import PriorWithEEGCondition
+from models.recon_prior import PriorWithEEGCondition, normalize_mode
+from recon_common import (
+    get_scheduler,
+    load_checkpoint_meta,
+    make_generator,
+    normalize_image_id,
+    prior_seed,
+    sdxl_seed,
+)
 
 
 def create_logger(path):
@@ -62,11 +67,13 @@ def find_latest_prior(mode: str) -> str:
         raise FileNotFoundError(parent)
     cands = []
     for name in os.listdir(parent):
-        p = os.path.join(parent, name, "prior_best.pth")
-        if os.path.isfile(p):
-            cands.append(p)
+        for fname in ("prior_best_semantic.pth", "prior_best_mse.pth", "prior_best.pth"):
+            p = os.path.join(parent, name, fname)
+            if os.path.isfile(p):
+                cands.append(p)
+                break
     if not cands:
-        raise FileNotFoundError("no prior_best.pth under {}".format(parent))
+        raise FileNotFoundError("no prior checkpoint under {}".format(parent))
     cands.sort(key=lambda p: os.path.getmtime(p), reverse=True)
     return cands[0]
 
@@ -79,47 +86,54 @@ def parse_subjects(spec: str):
 
 
 @torch.no_grad()
-def sample_prior_embeds(
-    model: PriorWithEEGCondition,
-    z_e: torch.Tensor,
-    f_e: torch.Tensor,
+def sample_prior_one(
+    model,
+    z_e,
+    f_e,
     scheduler,
-    num_inference_steps: int = 50,
-    guidance_scale: float = 2.0,
+    image_embed_scale,
+    num_inference_steps=50,
+    guidance_scale=2.0,
     generator=None,
 ):
+    """Single-sample prior draw with dedicated generator (batch-size invariant)."""
     device = z_e.device
     model.eval()
-    N = z_e.shape[0]
     try:
         from diffusers.pipelines.stable_diffusion_xl.pipeline_stable_diffusion_xl import (
             retrieve_timesteps,
         )
 
-        timesteps, _ = retrieve_timesteps(
-            scheduler, num_inference_steps, device, None
-        )
+        timesteps, _ = retrieve_timesteps(scheduler, num_inference_steps, device, None)
     except Exception:
         scheduler.set_timesteps(num_inference_steps, device=device)
         timesteps = scheduler.timesteps
 
     h_t = torch.randn(
-        N, model.embed_dim, generator=generator, device=device, dtype=z_e.dtype
+        1, model.embed_dim, generator=generator, device=device, dtype=z_e.dtype
     )
     for t_val in timesteps:
-        t = torch.ones(N, dtype=torch.long, device=device) * int(t_val)
+        t = torch.ones(1, dtype=torch.long, device=device) * int(t_val)
         if guidance_scale == 0:
             noise_pred = model(h_t, t, z_e, f_e, drop_cond=True)
         else:
-            noise_pred_cond = model(h_t, t, z_e, f_e, drop_cond=False)
-            noise_pred_uncond = model(h_t, t, z_e, f_e, drop_cond=True)
-            noise_pred = noise_pred_uncond + guidance_scale * (
-                noise_pred_cond - noise_pred_uncond
-            )
-        h_t = scheduler.step(
-            noise_pred, int(t_val), h_t, generator=generator
-        ).prev_sample
-    return h_t
+            cond = model(h_t, t, z_e, f_e, drop_cond=False)
+            uncond = model(h_t, t, z_e, f_e, drop_cond=True)
+            noise_pred = uncond + guidance_scale * (cond - uncond)
+        # per-step noise from the same generator for reproducibility
+        var_noise = torch.randn(
+            h_t.shape, generator=generator, device=device, dtype=h_t.dtype
+        )
+        try:
+            h_t = scheduler.step(
+                noise_pred, int(t_val), h_t, generator=None, variance_noise=var_noise
+            ).prev_sample
+        except TypeError:
+            h_t = scheduler.step(
+                noise_pred, int(t_val), h_t, generator=generator
+            ).prev_sample
+    h_unit = h_t / max(float(image_embed_scale), 1e-8)
+    return h_unit.squeeze(0), h_t.squeeze(0)
 
 
 def load_gt_tensor(image_root: str, keys, size=256):
@@ -133,7 +147,7 @@ def load_gt_tensor(image_root: str, keys, size=256):
     )
     imgs = []
     for k in keys:
-        k_norm = str(k).replace("\\", "/")
+        k_norm = normalize_image_id(k)
         path = os.path.join(image_root, k_norm)
         if not os.path.isfile(path):
             raise FileNotFoundError(path)
@@ -149,7 +163,9 @@ def build_work_items(eeg_test, subjects, pool, max_images):
         for sub in subjects:
             blob_s = eeg_test[sub]
             for i, k in enumerate(blob_s["keys"]):
-                by_key[k].append((blob_s["z_e"][i], blob_s["f_e"][i]))
+                by_key[normalize_image_id(k)].append(
+                    (blob_s["z_e"][i], blob_s["f_e"][i])
+                )
         keys = sorted(by_key.keys())
         if max_images > 0:
             keys = keys[:max_images]
@@ -164,7 +180,7 @@ def build_work_items(eeg_test, subjects, pool, max_images):
     items = []
     for sub in subjects:
         blob_s = eeg_test[sub]
-        keys = list(blob_s["keys"])
+        keys = [normalize_image_id(k) for k in blob_s["keys"]]
         z_e = blob_s["z_e"]
         f_e = blob_s["f_e"]
         if max_images > 0:
@@ -177,7 +193,11 @@ def build_work_items(eeg_test, subjects, pool, max_images):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--mode", choices=["r1", "r2"], default="r2")
+    p.add_argument(
+        "--mode",
+        choices=["r1", "r2", "r2_dynamic", "r2_static", "r2_mean", "mlp", "gt_clip"],
+        default="r2",
+    )
     p.add_argument("--prior_ckpt", default=None)
     p.add_argument(
         "--feature_dir",
@@ -189,8 +209,7 @@ def main():
     p.add_argument("--prior_steps", type=int, default=50)
     p.add_argument("--prior_guidance", type=float, default=2.0)
     p.add_argument("--sdxl_steps", type=int, default=4)
-    p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--batch_prior", type=int, default=32)
+    p.add_argument("--seed", type=int, default=42, help="base seed for per-sample hashes")
     p.add_argument(
         "--sdxl_path",
         default=os.environ.get("SDXL_TURBO_PATH", "stabilityai/sdxl-turbo"),
@@ -201,25 +220,26 @@ def main():
     )
     p.add_argument("--max_images", type=int, default=0)
     p.add_argument("--skip_sdxl", action="store_true")
+    p.add_argument("--embeds_dir", default=None)
+    p.add_argument("--use_gt_clip", action="store_true")
     p.add_argument(
-        "--embeds_dir",
+        "--image_embed_scale",
+        type=float,
         default=None,
-        help="If set, skip phase1 and load prior_embeds_sub*.pt from this dir",
+        help="override; default from checkpoint (legacy=1.0)",
     )
-    p.add_argument(
-        "--use_gt_clip",
-        action="store_true",
-        help="R3.6 upper bound: skip prior; feed GT OpenCLIP embeds from image_clip_vit_h.pt",
-    )
+    p.add_argument("--clip_sample", type=int, default=None, help="override 0/1; default from ckpt")
+    p.add_argument("--l2_normalize_pred", type=int, default=1,
+                   help="L2-normalize embeds before IP-Adapter (match GT-CLIP)")
     args = p.parse_args()
 
+    if args.use_gt_clip:
+        args.mode = "gt_clip"
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    mode_tag = "gt_clip" if args.use_gt_clip else args.mode
+    mode_tag = args.mode
     out_dir = args.out_dir or os.path.join(
-        ROOT,
-        "logs",
-        "recon_sdxl_{}".format(mode_tag),
-        time.strftime("%Y-%m-%d-%H-%M"),
+        ROOT, "logs", "recon_sdxl_{}".format(mode_tag), time.strftime("%Y-%m-%d-%H-%M")
     )
     os.makedirs(out_dir, exist_ok=True)
     img_dir = os.path.join(out_dir, "images")
@@ -230,13 +250,11 @@ def main():
 
     data_path = os.path.join(os.path.dirname(ROOT), "data", "things-eeg")
     image_root = os.path.join(data_path, "image_set")
-    gen = torch.Generator(device=device)
-    gen.manual_seed(args.seed)
 
-    sampled = []  # list of (sub, keys, h_cpu)
+    sampled = []  # (sub, keys, h_cpu)
+    noise_manifest = []
 
-    if args.use_gt_clip:
-        # -------- R3.6: GT CLIP embeds (no prior) --------
+    if args.mode == "gt_clip" or args.use_gt_clip:
         logger.info("use_gt_clip: load image_clip_vit_h.pt (skip prior)")
         write_progress(out_dir, "phase1_gt_clip")
         eeg_test = torch.load(
@@ -245,18 +263,25 @@ def main():
         img_emb = torch.load(
             os.path.join(args.feature_dir, "image_clip_vit_h.pt"), weights_only=False
         )
+        img_emb = {normalize_image_id(k): v for k, v in img_emb.items()}
         subjects = parse_subjects(args.subjects)
         work_items = build_work_items(eeg_test, subjects, args.pool, args.max_images)
         miss = 0
         for sub, keys, _z, _f in work_items:
-            hs = []
-            ok_keys = []
+            hs, ok_keys = [], []
             for k in keys:
                 if k not in img_emb:
                     miss += 1
                     continue
                 hs.append(img_emb[k])
                 ok_keys.append(k)
+                noise_manifest.append({
+                    "subject": sub,
+                    "image_id": k,
+                    "prior_seed": None,
+                    "sdxl_seed": sdxl_seed(args.seed, sub, k),
+                    "source": "gt_clip",
+                })
             if not hs:
                 continue
             h_all = torch.stack(hs, 0)
@@ -269,8 +294,8 @@ def main():
         if miss:
             logger.warning("gt_clip missing embeds: %d", miss)
         write_progress(out_dir, "phase1_gt_clip_done")
+
     elif args.embeds_dir:
-        # -------- Resume phase1 embeds --------
         emb_dir = args.embeds_dir
         logger.info("resume embeds from %s", emb_dir)
         write_progress(out_dir, "phase1_resume_from_{}".format(emb_dir))
@@ -282,24 +307,86 @@ def main():
         for fp in files:
             blob_e = torch.load(fp, map_location="cpu", weights_only=False)
             sampled.append((blob_e["subject"], blob_e["keys"], blob_e["h"]))
-            # copy into current out_dir
             torch.save(blob_e, os.path.join(out_dir, os.path.basename(fp)))
+            for k in blob_e["keys"]:
+                noise_manifest.append({
+                    "subject": blob_e["subject"],
+                    "image_id": normalize_image_id(k),
+                    "prior_seed": None,
+                    "sdxl_seed": sdxl_seed(args.seed, blob_e["subject"], k),
+                    "source": "embeds_dir",
+                })
             logger.info("loaded %s n=%d", fp, len(blob_e["keys"]))
+
+    elif args.mode == "mlp":
+        ckpt_path = args.prior_ckpt or find_latest_prior("mlp")
+        logger.info("mlp ckpt=%s", ckpt_path)
+        from recon_train_mlp import MLPMapper
+
+        blob = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        model = MLPMapper().to(device)
+        model.load_state_dict(blob["model"], strict=True)
+        model.eval()
+        eeg_test = torch.load(
+            os.path.join(args.feature_dir, "eeg_test.pt"), weights_only=False
+        )
+        subjects = parse_subjects(args.subjects)
+        work_items = build_work_items(eeg_test, subjects, args.pool, args.max_images)
+        with torch.no_grad():
+            for sub, keys, z_e_all, f_e_all in work_items:
+                h_all = model(z_e_all.to(device)).cpu()
+                for k in keys:
+                    noise_manifest.append({
+                        "subject": sub,
+                        "image_id": k,
+                        "prior_seed": None,
+                        "sdxl_seed": sdxl_seed(args.seed, sub, k),
+                        "source": "mlp",
+                    })
+                torch.save(
+                    {"keys": keys, "h": h_all, "subject": sub, "source": "mlp"},
+                    os.path.join(out_dir, "prior_embeds_sub{}.pt".format(sub)),
+                )
+                sampled.append((sub, keys, h_all))
+                logger.info("mlp subject=%s n=%d", sub, len(keys))
+        del model
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
     else:
-        ckpt_path = args.prior_ckpt or find_latest_prior(args.mode)
+        ckpt_path = args.prior_ckpt or find_latest_prior(
+            "r2" if args.mode == "r2_dynamic" else args.mode
+        )
         logger.info("prior_ckpt=%s", ckpt_path)
         logger.info("text_prompt=ALWAYS empty")
         write_progress(out_dir, "phase1_prior_sampling")
 
         blob = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        mode = blob.get("mode", args.mode)
+        meta = load_checkpoint_meta(blob)
+        if meta.get("_compat_warning"):
+            warnings.warn(meta["_compat_warning"])
+            logger.warning(meta["_compat_warning"])
+        mode = normalize_mode(blob.get("mode", args.mode))
+        scale = (
+            float(args.image_embed_scale)
+            if args.image_embed_scale is not None
+            else float(meta["image_embed_scale"])
+        )
+        clip_sample = (
+            bool(args.clip_sample)
+            if args.clip_sample is not None
+            else bool(meta["clip_sample"])
+        )
+        logger.info("loaded meta scale=%s clip_sample=%s mode=%s", scale, clip_sample, mode)
+
         model = PriorWithEEGCondition(mode=mode).to(device)
         model.load_state_dict(blob["model"], strict=True)
         model.eval()
-
-        from diffusers.schedulers import DDPMScheduler
-
-        scheduler = DDPMScheduler(num_train_timesteps=1000)
+        scheduler = get_scheduler(
+            num_train_timesteps=int(meta.get("num_train_timesteps", 1000)),
+            prediction_type=meta.get("prediction_type", "epsilon"),
+            clip_sample=clip_sample,
+        )
 
         eeg_test = torch.load(
             os.path.join(args.feature_dir, "eeg_test.pt"), weights_only=False
@@ -307,29 +394,46 @@ def main():
         subjects = parse_subjects(args.subjects)
         work_items = build_work_items(eeg_test, subjects, args.pool, args.max_images)
 
-        # -------- Phase 1: prior → CLIP embeds (cpu) --------
         for sub, keys, z_e_all, f_e_all in work_items:
             logger.info("prior sample subject=%s n=%d", sub, len(keys))
-            hs = []
-            for start in tqdm.tqdm(
-                range(0, len(keys), args.batch_prior), desc="prior_sub{}".format(sub)
-            ):
-                end = min(start + args.batch_prior, len(keys))
-                z_b = z_e_all[start:end].to(device=device, dtype=torch.float32)
-                f_b = f_e_all[start:end].to(device=device, dtype=torch.float32)
-                h = sample_prior_embeds(
+            hs, raw_norms = [], []
+            for i in tqdm.tqdm(range(len(keys)), desc="prior_sub{}".format(sub)):
+                k = keys[i]
+                pseed = prior_seed(args.seed, sub, k)
+                gen = make_generator(device, pseed)
+                z_b = z_e_all[i : i + 1].to(device=device, dtype=torch.float32)
+                f_b = f_e_all[i : i + 1].to(device=device, dtype=torch.float32)
+                h_u, h_raw = sample_prior_one(
                     model,
                     z_b,
                     f_b,
                     scheduler,
+                    scale,
                     num_inference_steps=args.prior_steps,
                     guidance_scale=args.prior_guidance,
                     generator=gen,
                 )
-                hs.append(h.detach().cpu())
-            h_all = torch.cat(hs, 0)
+                hs.append(h_u.cpu())
+                raw_norms.append(float(h_raw.float().norm().cpu()))
+                noise_manifest.append({
+                    "subject": sub,
+                    "image_id": k,
+                    "prior_seed": pseed,
+                    "sdxl_seed": sdxl_seed(args.seed, sub, k),
+                    "source": "prior",
+                    "pred_raw_norm": raw_norms[-1],
+                })
+            h_all = torch.stack(hs, 0)
+            if args.l2_normalize_pred:
+                h_all = F.normalize(h_all.float(), dim=-1)
             torch.save(
-                {"keys": keys, "h": h_all, "subject": sub},
+                {
+                    "keys": keys,
+                    "h": h_all,
+                    "subject": sub,
+                    "image_embed_scale": scale,
+                    "raw_norms": raw_norms,
+                },
                 os.path.join(out_dir, "prior_embeds_sub{}.pt".format(sub)),
             )
             sampled.append((sub, keys, h_all))
@@ -339,23 +443,20 @@ def main():
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
+    with open(os.path.join(out_dir, "noise_manifest.json"), "w", encoding="utf-8") as f:
+        json.dump(noise_manifest, f, indent=2)
+
     if args.skip_sdxl:
         logger.info("skip_sdxl: embeds only -> %s", out_dir)
         write_progress(out_dir, "done_embeds_only")
         print("DONE", out_dir)
         return
 
-    # -------- Phase 2: SDXL + IP-Adapter (empty text) --------
     write_progress(out_dir, "phase2_load_sdxl")
-    # Prefer scripts/ module (always sync with scripts/); fallback to models/
     try:
         from recon_sdxl_generator import Generator4Embeds
     except ImportError:
-        sys.path.insert(0, os.path.join(ROOT, "scripts"))
-        try:
-            from recon_sdxl_generator import Generator4Embeds
-        except ImportError:
-            from models.recon_sdxl_pipeline import Generator4Embeds
+        from models.recon_sdxl_pipeline import Generator4Embeds
 
     logger.info("load SDXL=%s IP-Adapter=%s", args.sdxl_path, args.ip_adapter_repo)
     generator = Generator4Embeds(
@@ -368,7 +469,10 @@ def main():
     to_tensor = transforms.Compose(
         [transforms.Resize((256, 256)), transforms.ToTensor()]
     )
-    all_recons, all_gts, all_keys_flat = [], [], []
+    all_recons, all_gts, all_keys_flat, all_subs_flat = [], [], [], []
+
+    # index sdxl seeds
+    seed_map = {(m["subject"], m["image_id"]): m["sdxl_seed"] for m in noise_manifest}
 
     for sub, keys, h_all in sampled:
         sub_dir = os.path.join(
@@ -379,17 +483,20 @@ def main():
         logger.info("SDXL decode subject=%s n=%d", sub, len(keys))
         recon_tensors = []
         for idx in tqdm.tqdm(range(len(keys)), desc="sdxl_sub{}".format(sub)):
-            key = keys[idx]
-            safe = str(key).replace("/", "__").replace("\\", "__")
-            # ALWAYS empty text — user requirement
-            # keep batch dim: (1, 1024), never h_all[idx] which is (1024,)
+            key = normalize_image_id(keys[idx])
+            safe = key.replace("/", "__").replace("\\", "__")
             emb_i = h_all[idx : idx + 1].reshape(1, 1024)
+            if args.l2_normalize_pred:
+                emb_i = F.normalize(emb_i.float(), dim=-1)
+            sseed = seed_map.get((sub, key), sdxl_seed(args.seed, sub, key))
+            gen = make_generator(device, sseed)
             if idx == 0:
-                logger.info("first embed shape=%s", tuple(emb_i.shape))
+                logger.info("first embed shape=%s sdxl_seed=%s", tuple(emb_i.shape), sseed)
             pil = generator.generate(emb_i, text_prompt="", generator=gen)
             pil.save(os.path.join(sub_dir, "{:04d}_{}.png".format(idx, safe)))
             recon_tensors.append(to_tensor(pil))
             all_keys_flat.append(key)
+            all_subs_flat.append(sub)
             if (idx + 1) % 20 == 0:
                 write_progress(
                     out_dir, "phase2_sub={}_i={}/{}".format(sub, idx + 1, len(keys))
@@ -411,6 +518,8 @@ def main():
     torch.save(cat_g, os.path.join(out_dir, "all_images.pt"))
     with open(os.path.join(out_dir, "keys.json"), "w") as f:
         json.dump(all_keys_flat, f, indent=2)
+    with open(os.path.join(out_dir, "subjects.json"), "w") as f:
+        json.dump(all_subs_flat, f, indent=2)
     logger.info("TOTAL recons=%d", cat_r.shape[0])
     write_progress(out_dir, "done n={}".format(cat_r.shape[0]))
     logger.info("=== SDXL generate DONE ===")

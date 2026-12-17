@@ -1,7 +1,12 @@
-"""Diffusion prior + diffusion-step temporal attention for EEG→image reconstruction.
+"""Diffusion prior + EEG temporal conditioning for reconstruction.
 
-R1: condition = Z_E only
-R2: condition = Z_E + gamma * TemporalAttention(t, F_E)
+Modes
+-----
+r1         : C = Z_E
+r2         : C_t = Z_E + gamma * TemporalAttention(t, F_E)     # dynamic (legacy name)
+r2_dynamic : alias of r2
+r2_static  : C   = Z_E + gamma * TemporalAttention(t=500, F_E)  # Query fixed
+r2_mean    : C   = Z_E + gamma * W_o(Mean(H))                   # no attention (R5.2)
 """
 
 from __future__ import annotations
@@ -14,6 +19,18 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from models.Encoder import EEG_TEMPORAL_WINDOWS, _ms_to_idx
+
+PRIOR_MODES = ("r1", "r2", "r2_dynamic", "r2_static", "r2_mean")
+STATIC_QUERY_T = 500
+
+
+def normalize_mode(mode: str) -> str:
+    m = mode.lower().strip()
+    if m == "r2_dynamic":
+        return "r2"
+    if m not in ("r1", "r2", "r2_static", "r2_mean"):
+        raise ValueError("unknown prior mode {!r}; expected {}".format(mode, PRIOR_MODES))
+    return m
 
 
 def sinusoidal_time_embed(t: torch.Tensor, dim: int) -> torch.Tensor:
@@ -162,7 +179,6 @@ class TemporalAttentionScheduler(nn.Module):
 
         self.token_proj = nn.Linear(n_spatial, token_dim)
         centers = _token_center_ms(windows_ms, pool_len)  # ms
-        # also keep sample-index scale for PE
         centers_idx = centers * temporal_len / 1000.0
         self.register_buffer('token_time', centers_idx)  # (60,)
 
@@ -177,16 +193,38 @@ class TemporalAttentionScheduler(nn.Module):
         self.W_v = nn.Linear(token_dim, token_dim)
         self.W_o = nn.Linear(token_dim, out_dim)
 
-    def forward(
-        self, t: torch.Tensor, f_e: torch.Tensor, return_attn: bool = False
-    ):
-        # f_e: B, n, m, k  with m=25, k=10, n=6
+    def encode_tokens(self, f_e: torch.Tensor) -> torch.Tensor:
+        # f_e: B, n, m, k  -> H: B,60,128
         B, n, m, k = f_e.shape
         assert n == self.n_win and m == self.n_spatial and k == self.pool_len
-        tokens = f_e.permute(0, 1, 3, 2).reshape(B, self.n_tokens, m)  # B,60,25
-        h = self.token_proj(tokens)  # B,60,128
-        pe = self.pos_mlp(sinusoidal_time_embed(self.token_time, self.token_dim))  # 60,128
-        h = h + pe.unsqueeze(0)
+        tokens = f_e.permute(0, 1, 3, 2).reshape(B, self.n_tokens, m)
+        h = self.token_proj(tokens)
+        pe = self.pos_mlp(sinusoidal_time_embed(self.token_time, self.token_dim))
+        return h + pe.unsqueeze(0)
+
+    def forward(
+        self,
+        t: torch.Tensor,
+        f_e: torch.Tensor,
+        return_attn: bool = False,
+        shuffle_token_content: bool = False,
+    ):
+        """
+        shuffle_token_content: permute content tokens while keeping positional PE
+        fixed (breaks content↔time correspondence; for R5.7-style ablation).
+        """
+        h = self.encode_tokens(f_e)  # B,60,128
+        if shuffle_token_content:
+            # shuffle content along token dim with a fixed perm (same for batch)
+            perm = torch.randperm(self.n_tokens, device=h.device)
+            # re-encode without PE then add PE in original order... simpler:
+            # shuffle H after removing PE is hard; instead shuffle raw tokens before PE
+            B, n, m, k = f_e.shape
+            tokens = f_e.permute(0, 1, 3, 2).reshape(B, self.n_tokens, m)
+            tokens = tokens[:, perm, :]
+            h = self.token_proj(tokens)
+            pe = self.pos_mlp(sinusoidal_time_embed(self.token_time, self.token_dim))
+            h = h + pe.unsqueeze(0)
 
         q = self.W_q(self.t_embed(t)).unsqueeze(1)  # B,1,128
         keys = self.W_k(h)
@@ -196,25 +234,37 @@ class TemporalAttentionScheduler(nn.Module):
         r = attn @ vals  # B,1,128
         z_t = self.W_o(r.squeeze(1))  # B,1024
         if return_attn:
-            return z_t, attn.squeeze(1)  # B,1024 ; B,60
+            return z_t, attn.squeeze(1)
         return z_t
+
+    def forward_mean_pool(self, f_e: torch.Tensor) -> torch.Tensor:
+        """R5.2: Z_T = W_o(Mean(H)) — no attention / no diffusion-step query."""
+        h = self.encode_tokens(f_e)  # B,60,128
+        return self.W_o(h.mean(dim=1))
 
 
 class PriorWithEEGCondition(nn.Module):
     """
-    mode='r1': C = Z_E
-    mode='r2': C = Z_E + gamma * TemporalAttention(t, F_E), gamma init 0
+    mode='r1'        : C = Z_E
+    mode='r2'        : C = Z_E + gamma * TemporalAttention(t, F_E)
+    mode='r2_static' : C = Z_E + gamma * TemporalAttention(t=500, F_E)
+    mode='r2_mean'   : C = Z_E + gamma * W_o(Mean(H))
     """
 
-    def __init__(self, mode: str = 'r1', embed_dim: int = 1024, dropout: float = 0.0):
+    def __init__(
+        self,
+        mode: str = 'r1',
+        embed_dim: int = 1024,
+        dropout: float = 0.0,
+        static_query_t: int = STATIC_QUERY_T,
+    ):
         super().__init__()
-        if mode not in ('r1', 'r2'):
-            raise ValueError(mode)
-        self.mode = mode
+        self.mode = normalize_mode(mode)
+        self.static_query_t = int(static_query_t)
         self.prior = DiffusionPriorUNet(embed_dim=embed_dim, cond_dim=embed_dim, dropout=dropout)
         self.temporal = None
         self.gamma = None
-        if mode == 'r2':
+        if self.mode in ('r2', 'r2_static', 'r2_mean'):
             self.temporal = TemporalAttentionScheduler(out_dim=embed_dim)
             self.gamma = nn.Parameter(torch.zeros(1))
 
@@ -222,15 +272,54 @@ class PriorWithEEGCondition(nn.Module):
     def embed_dim(self):
         return self.prior.embed_dim
 
-    def build_condition(self, t: torch.Tensor, z_e: torch.Tensor, f_e: Optional[torch.Tensor]):
+    def temporal_query_t(self, t: torch.Tensor, force_static: bool = False) -> torch.Tensor:
+        if force_static or self.mode == 'r2_static':
+            return torch.full_like(t, self.static_query_t)
+        return t
+
+    def build_condition(
+        self,
+        t: torch.Tensor,
+        z_e: torch.Tensor,
+        f_e: Optional[torch.Tensor],
+        force_static_query: bool = False,
+        force_gamma_zero: bool = False,
+        shuffle_token_content: bool = False,
+    ):
         if self.mode == 'r1' or self.temporal is None or f_e is None:
             return z_e
-        z_t = self.temporal(t, f_e)
+        if self.mode == 'r2_mean':
+            z_t = self.temporal.forward_mean_pool(f_e)
+        else:
+            t_q = self.temporal_query_t(t, force_static=force_static_query)
+            z_t = self.temporal(
+                t_q, f_e, shuffle_token_content=shuffle_token_content
+            )
+        if force_gamma_zero:
+            return z_e
         return z_e + self.gamma * z_t
 
-    def forward(self, x, t, z_e, f_e=None, drop_cond: bool = False):
+    def forward(
+        self,
+        x,
+        t,
+        z_e,
+        f_e=None,
+        drop_cond: bool = False,
+        force_static_query: bool = False,
+        force_gamma_zero: bool = False,
+        shuffle_token_content: bool = False,
+    ):
         if drop_cond:
             c = None
         else:
-            c = self.build_condition(t, z_e, f_e)
+            c = self.build_condition(
+                t,
+                z_e,
+                f_e,
+                force_static_query=force_static_query,
+                force_gamma_zero=force_gamma_zero,
+                shuffle_token_content=shuffle_token_content,
+            )
+        # U-Net always sees the true diffusion timestep t
         return self.prior(x, t, c)
