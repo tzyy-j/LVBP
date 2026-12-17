@@ -472,7 +472,6 @@ def main():
     sched_meta = meta_r2 if meta_r2 else meta_r1
     scale_r1 = float(meta_r1.get("image_embed_scale", 1.0))
     scale_r2 = float(meta_r2.get("image_embed_scale", 1.0))
-    scheduler = scheduler_from_meta(sched_meta)
     logger.info(
         "diagnose schedule clip_sample=%s scale_r1=%s scale_r2=%s",
         sched_meta.get("clip_sample"),
