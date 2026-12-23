@@ -224,7 +224,7 @@ def main():
 
     with open(os.path.join(out_dir, "history.json"), "w") as f:
         json.dump(history, f, indent=2)
-    logger.info("DONE mode=%s best_cos={:.4f} -> {}".format(mode, best_cos, out_dir))
+    logger.info("DONE mode={} best_cos={:.4f} -> {}".format(mode, best_cos, out_dir))
     print("DONE", out_dir)
 
 

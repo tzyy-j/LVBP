@@ -52,11 +52,56 @@ if [ ! -f "$R45_CKPT" ]; then
   exit 1
 fi
 
+mlp_done() {
+  local out="$1"
+  [ -f "$out/mlp_best_semantic.pth" ] || return 1
+  [ -f "$out/history.json" ] || return 1
+  python - "$out" "$EPOCHS" <<'PY'
+import json, sys
+hist = json.load(open(sys.argv[1] + "/history.json", encoding="utf-8"))
+need = int(sys.argv[2])
+sys.exit(0 if len(hist) >= need else 1)
+PY
+}
+
+prior_done() {
+  local out="$1"
+  [ -f "$out/prior_best_semantic.pth" ] || return 1
+  [ -f "$out/history.json" ] || return 1
+  python - "$out" "$EPOCHS" <<'PY'
+import json, sys
+hist = json.load(open(sys.argv[1] + "/history.json", encoding="utf-8"))
+need = int(sys.argv[2])
+sys.exit(0 if len(hist) >= need else 1)
+PY
+}
+
+mark_mlp_done_log() {
+  # Repair older runs that crashed on the DONE log line after finishing epochs.
+  local out="$1" mode="$2"
+  if [ -f "$out/train.log" ] && ! grep -q "DONE mode=" "$out/train.log" 2>/dev/null; then
+    local cos
+    cos="$(python - "$out" <<'PY'
+import torch, sys
+b=torch.load(sys.argv[1]+"/mlp_best_semantic.pth", map_location="cpu", weights_only=False)
+print("{:.4f}".format(float(b.get("val_cos", 0.0))))
+PY
+)"
+    echo "DONE mode=${mode} best_cos=${cos} -> ${out}" >> "$out/train.log"
+  fi
+}
+
 run_mlp() {
   local id="$1" mode="$2"
   local out="$BASE/$id"
   mkdir -p "$out"
   echo "" | tee -a "$SUMMARY"
+  if [ "${SKIP_DONE:-1}" = "1" ] && mlp_done "$out"; then
+    mark_mlp_done_log "$out" "$mode"
+    echo "########## $id SKIP (already done) $(date -Is) ##########" | tee -a "$SUMMARY"
+    grep -E "val_cos=|saved mlp_best|DONE mode=" "$out/train.log" 2>/dev/null | tail -n 6 | tee -a "$SUMMARY" || true
+    return 0
+  fi
   echo "########## $id mode=$mode init_mlp=$R45_CKPT $(date -Is) ##########" | tee -a "$SUMMARY"
   echo "running:$id" > logs/recon_exp_r567/STATUS.txt
   python scripts/recon_train_mlp.py \
@@ -81,25 +126,29 @@ run_mlp R6 mlp_static
 
 # R7: dynamic temporal prior (diffusion)
 echo "" | tee -a "$SUMMARY"
-echo "########## R7 mode=r2 (dynamic prior) scale=$R7_SCALE clip_sample=$R7_CLIP_SAMPLE $(date -Is) ##########" | tee -a "$SUMMARY"
-echo "running:R7" > logs/recon_exp_r567/STATUS.txt
-mkdir -p "$BASE/R7"
-python scripts/recon_train_prior.py \
-  --mode r2 \
-  --feature_dir "$FEATURE_DIR" \
-  --split_manifest "$SPLIT" \
-  --group_by concept \
-  --out_dir "$BASE/R7" \
-  --epochs "$EPOCHS" \
-  --batch_size "$BS" \
-  --lr "$LR" \
-  --seed "$SEED" \
-  --image_embed_scale "$R7_SCALE" \
-  --clip_sample "$R7_CLIP_SAMPLE" \
-  --prediction_type epsilon \
-  --semantic_every 5 \
-  2>&1 | tee "$BASE/R7/runner.log" | tee -a "$BASE/runner_all.log"
-grep -E "val_cos=|BEST val_|saved prior_best_semantic" "$BASE/R7/train.log" 2>/dev/null | tail -n 8 | tee -a "$SUMMARY" || true
+if [ "${SKIP_DONE:-1}" = "1" ] && prior_done "$BASE/R7"; then
+  echo "########## R7 SKIP (already done) $(date -Is) ##########" | tee -a "$SUMMARY"
+else
+  echo "########## R7 mode=r2 (dynamic prior) scale=$R7_SCALE clip_sample=$R7_CLIP_SAMPLE $(date -Is) ##########" | tee -a "$SUMMARY"
+  echo "running:R7" > logs/recon_exp_r567/STATUS.txt
+  mkdir -p "$BASE/R7"
+  python scripts/recon_train_prior.py \
+    --mode r2 \
+    --feature_dir "$FEATURE_DIR" \
+    --split_manifest "$SPLIT" \
+    --group_by concept \
+    --out_dir "$BASE/R7" \
+    --epochs "$EPOCHS" \
+    --batch_size "$BS" \
+    --lr "$LR" \
+    --seed "$SEED" \
+    --image_embed_scale "$R7_SCALE" \
+    --clip_sample "$R7_CLIP_SAMPLE" \
+    --prediction_type epsilon \
+    --semantic_every 5 \
+    2>&1 | tee "$BASE/R7/runner.log" | tee -a "$BASE/runner_all.log"
+  grep -E "val_cos=|BEST val_|saved prior_best_semantic" "$BASE/R7/train.log" 2>/dev/null | tail -n 8 | tee -a "$SUMMARY" || true
+fi
 
 echo "" | tee -a "$SUMMARY"
 echo "=== Exp-R5/R6/R7 training DONE $(date -Is) ===" | tee -a "$SUMMARY"

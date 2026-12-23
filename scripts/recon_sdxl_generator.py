@@ -8,7 +8,6 @@ Embed shape MUST stay (B, 1, 1024) — a bare (1024,) breaks ImageProjection
 from __future__ import annotations
 
 import torch
-from diffusers import DiffusionPipeline
 
 
 def _as_ip_adapter_embeds(image_embeds: torch.Tensor, device, dtype) -> torch.Tensor:
@@ -44,6 +43,8 @@ class Generator4Embeds:
         self.num_inference_steps = num_inference_steps
         self.dtype = torch.float16
         self.device = device
+
+        from diffusers import DiffusionPipeline
 
         pipe = DiffusionPipeline.from_pretrained(
             sdxl_path,
@@ -81,4 +82,46 @@ class Generator4Embeds:
             guidance_scale=0.0,
             generator=generator,
         )
+        return out.images[0]
+
+    @torch.no_grad()
+    def generate_dual(
+        self,
+        emb_global,
+        emb_local,
+        text_prompt: str = "",
+        generator=None,
+        mode: str = "blend",
+        blend: float = 0.5,
+        local_scale: float = 0.5,
+    ):
+        """R10-D IP-Adapter injection.
+
+        mode='blend': L2-normalize((1-blend)*g + blend*l) then single inject
+        mode='stack': (B,2,1024) multi-image embeds into one IP-Adapter
+        mode='scale_blend': temporarily lower IP scale on blended embeds
+        """
+        import torch.nn.functional as F
+
+        g = _as_ip_adapter_embeds(emb_global, self.device, self.dtype)  # B,1,1024
+        l = _as_ip_adapter_embeds(emb_local, self.device, self.dtype)
+        g1 = F.normalize(g.float(), dim=-1)
+        l1 = F.normalize(l.float(), dim=-1)
+        mode = mode.lower()
+        if mode == "stack":
+            emb = torch.cat([g1, l1], dim=1).to(dtype=self.dtype)  # B,2,1024
+        elif mode == "scale_blend":
+            emb = F.normalize((1.0 - blend) * g1 + blend * l1, dim=-1).to(dtype=self.dtype)
+            self.pipe.set_ip_adapter_scale(float(local_scale))
+        else:  # blend
+            emb = F.normalize((1.0 - blend) * g1 + blend * l1, dim=-1).to(dtype=self.dtype)
+        out = self.pipe(
+            prompt="" if not text_prompt else text_prompt,
+            ip_adapter_image_embeds=[emb],
+            num_inference_steps=self.num_inference_steps,
+            guidance_scale=0.0,
+            generator=generator,
+        )
+        if mode == "scale_blend":
+            self.pipe.set_ip_adapter_scale(1.0)
         return out.images[0]
