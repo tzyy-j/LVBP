@@ -203,7 +203,10 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument(
         "--mode",
-        choices=["r1", "r2", "r2_dynamic", "r2_static", "r2_mean", "mlp", "gt_clip"],
+        choices=[
+            "r1", "r2", "r2_dynamic", "r2_static", "r2_mean",
+            "mlp", "mlp_st", "mlp_static", "gt_clip",
+        ],
         default="r2",
     )
     p.add_argument("--prior_ckpt", default=None)
@@ -326,13 +329,19 @@ def main():
                 })
             logger.info("loaded %s n=%d", fp, len(blob_e["keys"]))
 
-    elif args.mode == "mlp":
-        ckpt_path = args.prior_ckpt or find_latest_prior("mlp")
-        logger.info("mlp ckpt=%s", ckpt_path)
-        from recon_train_mlp import MLPMapper
+    elif args.mode in ("mlp", "mlp_st", "mlp_static"):
+        from models.recon_mlp import build_mlp_mapper, mlp_forward, normalize_mlp_mode
 
+        ckpt_path = args.prior_ckpt or find_latest_prior(args.mode)
+        logger.info("mlp mode=%s ckpt=%s", args.mode, ckpt_path)
         blob = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        model = MLPMapper().to(device)
+        ckpt_mode = normalize_mlp_mode(blob.get("mode", args.mode))
+        if ckpt_mode != normalize_mlp_mode(args.mode):
+            logger.warning(
+                "mode mismatch: --mode=%s but ckpt mode=%s; using ckpt mode",
+                args.mode, ckpt_mode,
+            )
+        model = build_mlp_mapper(ckpt_mode).to(device)
         model.load_state_dict(blob["model"], strict=True)
         model.eval()
         eeg_test = torch.load(
@@ -342,21 +351,23 @@ def main():
         work_items = build_work_items(eeg_test, subjects, args.pool, args.max_images)
         with torch.no_grad():
             for sub, keys, z_e_all, f_e_all in work_items:
-                h_all = model(z_e_all.to(device)).cpu()
+                h_all = mlp_forward(
+                    model, z_e_all.to(device), f_e_all.to(device)
+                ).cpu()
                 for k in keys:
                     noise_manifest.append({
                         "subject": sub,
                         "image_id": k,
                         "prior_seed": None,
                         "sdxl_seed": sdxl_seed(args.seed, sub, k),
-                        "source": "mlp",
+                        "source": ckpt_mode,
                     })
                 torch.save(
-                    {"keys": keys, "h": h_all, "subject": sub, "source": "mlp"},
+                    {"keys": keys, "h": h_all, "subject": sub, "source": ckpt_mode},
                     os.path.join(out_dir, "prior_embeds_sub{}.pt".format(sub)),
                 )
                 sampled.append((sub, keys, h_all))
-                logger.info("mlp subject=%s n=%d", sub, len(keys))
+                logger.info("%s subject=%s n=%d", ckpt_mode, sub, len(keys))
         del model
         if torch.cuda.is_available():
             torch.cuda.empty_cache()

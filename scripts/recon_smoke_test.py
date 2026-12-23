@@ -210,6 +210,42 @@ def test_fixed_val_noise_repro():
     print("OK fixed val noise repro")
 
 
+def test_mlp_r5_r6_forward():
+    """R4.5 / R5 / R6 mappers: shapes, γ=0 → R5/R6 ≈ R4.5, window weights sum to 1."""
+    from models.recon_mlp import (
+        MLPMapper,
+        SpatioTemporalMLP,
+        StaticTemporalMLP,
+        build_mlp_mapper,
+        mlp_forward,
+    )
+
+    z = F.normalize(torch.randn(4, 1024), dim=-1)
+    f = torch.randn(4, 6, 25, 10)
+    m0 = MLPMapper()
+    m5 = SpatioTemporalMLP()
+    m6 = StaticTemporalMLP()
+    with torch.no_grad():
+        h0 = m0(z)
+        # γ=0 → identical residual path into same MLP weights only if MLP shared;
+        # here just check shapes + γ init + static weights.
+        assert list(h0.shape) == [4, 1024]
+        assert abs(float(m5.gamma)) < 1e-8
+        assert abs(float(m6.gamma)) < 1e-8
+        h5 = m5(z, f)
+        h6 = m6(z, f)
+        assert list(h5.shape) == [4, 1024]
+        assert list(h6.shape) == [4, 1024]
+        _, w = m6.fusion(f, return_weights=True)
+        assert torch.allclose(w.sum(), torch.tensor(1.0), atol=1e-5)
+        for mode in ("mlp", "mlp_st", "mlp_static"):
+            m = build_mlp_mapper(mode)
+            out = mlp_forward(m, z, f)
+            assert list(out.shape) == [4, 1024]
+            assert torch.allclose(out.norm(dim=-1), torch.ones(4), atol=1e-4)
+    print("OK mlp R5/R6 forward")
+
+
 def main():
     test_ids_and_seeds()
     test_split_no_overlap()
@@ -222,6 +258,7 @@ def main():
     test_fixed_shuffle_perm()
     test_scale32_train_step_shapes()
     test_fixed_val_noise_repro()
+    test_mlp_r5_r6_forward()
     print("ALL SMOKE TESTS PASSED")
 
 

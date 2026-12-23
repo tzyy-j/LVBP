@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Stage4: prior → IP-Adapter + SDXL-Turbo (empty text) → per-subject MindEye metrics.
 #
-# Exp-R4/R5: ALWAYS pass an explicit checkpoint (prefer prior_best_semantic.pth).
-#   PRIOR_CKPT=logs/recon_exp4/<ts>/R4.4/prior_best_semantic.pth \
+# ALWAYS pass an explicit checkpoint (prefer *_best_semantic.pth).
+#   PRIOR_CKPT=logs/recon_exp4/<ts>/R4.5/mlp_best_semantic.pth MODE=mlp \
+#     bash scripts/run_recon_sdxl.sh
+#   PRIOR_CKPT=logs/recon_exp_r567/<ts>/R5/mlp_best_semantic.pth MODE=mlp_st \
 #     bash scripts/run_recon_sdxl.sh
 #
 # Legacy auto-pick of logs/recon_${MODE}/*/prior_best.pth is DISABLED by default

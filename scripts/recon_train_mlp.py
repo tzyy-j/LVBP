@@ -1,11 +1,13 @@
-"""Direct EEG→CLIP MLP baseline (Exp-R4.5). No diffusion prior, no SDXL in training.
+"""Direct EEG→CLIP MLP training (Exp-R4.5 / R5 / R6). No diffusion prior, no SDXL.
 
-  Linear(1024,2048) → GELU → Linear(2048,1024) → L2 Normalize
-  Loss: 1 - cos(pred, Z_I)
+Modes
+-----
+mlp        : R4.5 — MLP(Z_E)
+mlp_st     : R5   — MLP(Z_E + γ · SpatioTemporalEncode(F_E))
+mlp_static : R6   — MLP(Z_E + γ · StaticWindowFusion(F_E))
 
-Uses the same concept-grouped split_manifest as recon_train_prior.py.
-Saves mlp_best_semantic.pth / mlp_last.pth and pred embeds compatible with
-recon_generate_sdxl.py --embeds_dir.
+Protocol matches R4.5: same concept-grouped split_manifest, cos loss,
+semantic model selection (val_cos), mlp_best_semantic.pth.
 """
 
 from __future__ import annotations
@@ -18,7 +20,6 @@ import sys
 import time
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 import tqdm
@@ -28,34 +29,30 @@ SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, SCRIPTS)
 
-from recon_common import normalize_image_id, semantic_report_per_subject
-from recon_train_prior import gather_split, ensure_split_manifest
+from models.recon_mlp import (  # noqa: E402
+    MLP_MODES,
+    MLPMapper,
+    build_mlp_mapper,
+    mlp_forward,
+    normalize_mlp_mode,
+)
+from recon_common import normalize_image_id, semantic_report_per_subject  # noqa: E402
+from recon_train_prior import gather_split, ensure_split_manifest  # noqa: E402
 
-
-class MLPMapper(nn.Module):
-    def __init__(self, dim=1024, hidden=2048):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(dim, hidden),
-            nn.GELU(),
-            nn.Linear(hidden, dim),
-        )
-
-    def forward(self, z_e):
-        x = self.net(z_e)
-        return F.normalize(x, dim=-1)
+# Back-compat for recon_generate_sdxl imports
+__all__ = ["MLPMapper", "build_mlp_mapper", "mlp_forward", "MLP_MODES"]
 
 
 class PairDS(Dataset):
-    def __init__(self, z_e, z_i, subjects=None, image_ids=None):
-        self.z_e, self.z_i = z_e, z_i
+    def __init__(self, z_e, f_e, z_i, subjects=None, image_ids=None):
+        self.z_e, self.f_e, self.z_i = z_e, f_e, z_i
         self.subjects, self.image_ids = subjects, image_ids
 
     def __len__(self):
         return self.z_e.shape[0]
 
     def __getitem__(self, i):
-        out = {"z_e": self.z_e[i], "z_i": self.z_i[i]}
+        out = {"z_e": self.z_e[i], "f_e": self.f_e[i], "z_i": self.z_i[i]}
         if self.subjects is not None:
             out["subject"] = int(self.subjects[i])
         if self.image_ids is not None:
@@ -80,6 +77,7 @@ def create_logger(path):
 
 def main():
     p = argparse.ArgumentParser()
+    p.add_argument("--mode", choices=list(MLP_MODES), default="mlp")
     p.add_argument("--feature_dir", default=os.path.join(ROOT, "logs", "recon_cache", "features"))
     p.add_argument(
         "--split_manifest",
@@ -94,10 +92,11 @@ def main():
     p.add_argument("--seed", type=int, default=21)
     args = p.parse_args()
 
+    mode = normalize_mlp_mode(args.mode)
     torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     out_dir = args.out_dir or os.path.join(
-        ROOT, "logs", "recon_mlp", time.strftime("%Y-%m-%d-%H-%M")
+        ROOT, "logs", "recon_{}".format(mode), time.strftime("%Y-%m-%d-%H-%M")
     )
     os.makedirs(out_dir, exist_ok=True)
     logger = create_logger(out_dir)
@@ -108,7 +107,10 @@ def main():
     img_emb = torch.load(os.path.join(args.feature_dir, "image_clip_vit_h.pt"), weights_only=False)
     img_emb = {normalize_image_id(k): v for k, v in img_emb.items()}
     z_e, f_e, z_i, image_ids, concepts, subjects = gather_split(eeg_train, img_emb)
-    del f_e  # unused for MLP
+    logger.info(
+        "mode=%s pairs=%d z_e=%s f_e=%s",
+        mode, z_e.shape[0], tuple(z_e.shape), tuple(f_e.shape),
+    )
 
     man = ensure_split_manifest(
         args.split_manifest, image_ids, concepts, subjects.tolist(),
@@ -119,17 +121,20 @@ def main():
     tr_idx, val_idx = man["train_indices"], man["val_indices"]
 
     train_loader = DataLoader(
-        PairDS(z_e[tr_idx], z_i[tr_idx], subjects[tr_idx], [image_ids[i] for i in tr_idx]),
+        PairDS(
+            z_e[tr_idx], f_e[tr_idx], z_i[tr_idx],
+            subjects[tr_idx], [image_ids[i] for i in tr_idx],
+        ),
         batch_size=args.batch_size,
         shuffle=True,
         drop_last=True,
         generator=torch.Generator().manual_seed(args.seed),
     )
-    val_z_e, val_z_i = z_e[val_idx], z_i[val_idx]
+    val_z_e, val_f_e, val_z_i = z_e[val_idx], f_e[val_idx], z_i[val_idx]
     val_subs = subjects[val_idx].tolist()
     val_imgs = [image_ids[i] for i in val_idx]
 
-    model = MLPMapper().to(device)
+    model = build_mlp_mapper(mode).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
     best_cos = -1.0
     history = []
@@ -137,8 +142,10 @@ def main():
     for epoch in range(args.epochs):
         model.train()
         loss_sum, n = 0.0, 0
-        for batch in tqdm.tqdm(train_loader, desc="epoch {}".format(epoch)):
-            pred = model(batch["z_e"].to(device))
+        for batch in tqdm.tqdm(train_loader, desc="{} epoch {}".format(mode, epoch)):
+            pred = mlp_forward(
+                model, batch["z_e"].to(device), batch["f_e"].to(device)
+            )
             tgt = F.normalize(batch["z_i"].to(device), dim=-1)
             loss = (1.0 - (pred * tgt).sum(dim=-1)).mean()
             opt.zero_grad()
@@ -150,19 +157,31 @@ def main():
 
         model.eval()
         with torch.no_grad():
-            pred_v = model(val_z_e.to(device)).cpu()
+            pred_v = mlp_forward(
+                model, val_z_e.to(device), val_f_e.to(device)
+            ).cpu()
             sem = semantic_report_per_subject(pred_v, val_z_i, val_subs, val_imgs, seed=0)
+        gamma = None
+        if hasattr(model, "gamma") and model.gamma is not None:
+            gamma = float(model.gamma.detach().cpu())
         logger.info(
-            "epoch={} train_loss={:.4f} val_cos={:.4f} 2way={:.4f} top1={:.4f} top5={:.4f}".format(
-                epoch, train_loss, sem["cos_mean"], sem["two_way"], sem["top1"], sem["top5"]
+            "epoch={} train_loss={:.4f} val_cos={:.4f} 2way={:.4f} top1={:.4f} top5={:.4f}"
+            "{}".format(
+                epoch, train_loss, sem["cos_mean"], sem["two_way"], sem["top1"], sem["top5"],
+                " gamma={:.4f}".format(gamma) if gamma is not None else "",
             )
         )
-        history.append({"epoch": epoch, "train_loss": train_loss, **{k: sem[k] for k in
-                        ("cos_mean", "two_way", "top1", "top5")}})
+        row = {
+            "epoch": epoch,
+            "train_loss": train_loss,
+            "gamma": gamma,
+            **{k: sem[k] for k in ("cos_mean", "two_way", "top1", "top5")},
+        }
+        history.append(row)
 
         blob = {
             "model": model.state_dict(),
-            "mode": "mlp",
+            "mode": mode,
             "epoch": epoch,
             "val_cos": sem["cos_mean"],
             "image_embed_scale": 1.0,
@@ -170,6 +189,7 @@ def main():
             "split_manifest": os.path.abspath(args.split_manifest),
             "seed": args.seed,
             "semantic": sem,
+            "gamma": gamma,
         }
         torch.save(blob, os.path.join(out_dir, "mlp_last.pth"))
         if sem["cos_mean"] > best_cos:
@@ -180,7 +200,7 @@ def main():
 
     with open(os.path.join(out_dir, "history.json"), "w") as f:
         json.dump(history, f, indent=2)
-    logger.info("DONE best_cos={:.4f} -> {}".format(best_cos, out_dir))
+    logger.info("DONE mode=%s best_cos={:.4f} -> {}".format(mode, best_cos, out_dir))
     print("DONE", out_dir)
 
 
