@@ -5,6 +5,9 @@ Modes
 mlp         : R4.5 baseline — MLP(Z_E)
 mlp_st      : R5 — Z_E + γ · SpatioTemporalEncode(F_E) → MLP
 mlp_static  : R6 — Z_E + γ · StaticWindowFusion(F_E) → MLP  (no diffusion step t)
+
+R5 encodes 60 tokens with PE, then **flattens** (not mean-pools) so position
+encodings remain distinguishable before the Linear→1024 map.
 """
 
 from __future__ import annotations
@@ -44,7 +47,10 @@ class MLPMapper(nn.Module):
 
 
 class SpatioTemporalEncoder(nn.Module):
-    """F_E (B,6,25,10) → 60 tokens → mean-pool → Z_T (B,1024)."""
+    """F_E (B,6,25,10) → 60 tokens → Linear+PE → flatten → Linear(7680→1024).
+
+    Flatten preserves token order / PE; mean-pool would collapse PE to a constant.
+    """
 
     def __init__(
         self,
@@ -67,7 +73,7 @@ class SpatioTemporalEncoder(nn.Module):
         self.use_pe = use_pe
 
         self.token_proj = nn.Linear(n_spatial, token_dim)
-        self.out = nn.Linear(token_dim, out_dim)
+        self.out = nn.Linear(self.n_tokens * token_dim, out_dim)
         if use_pe:
             centers = _token_center_ms(windows_ms, pool_len)
             centers_idx = centers * temporal_len / 1000.0
@@ -86,7 +92,7 @@ class SpatioTemporalEncoder(nn.Module):
         if self.use_pe:
             pe = self.pos_mlp(sinusoidal_time_embed(self.token_time, self.token_dim))
             h = h + pe.unsqueeze(0)
-        return self.out(h.mean(dim=1))
+        return self.out(h.reshape(B, -1))
 
 
 class StaticWindowFusion(nn.Module):
@@ -115,7 +121,6 @@ class StaticWindowFusion(nn.Module):
     def forward(self, f_e: torch.Tensor, return_weights: bool = False):
         B, n, m, k = f_e.shape
         assert n == self.n_win and m == self.n_spatial and k == self.pool_len
-        # mean over local temporal pool → (B,6,25)
         win = f_e.mean(dim=-1)
         h = self.token_proj(win)  # B,6,D
         w = torch.softmax(self.win_logits, dim=0)  # (6,)
@@ -127,7 +132,7 @@ class StaticWindowFusion(nn.Module):
 
 
 class SpatioTemporalMLP(nn.Module):
-    """R5: ĥ = MLP(Z_E + γ · STEncode(F_E)). γ init 0 → starts as R4.5."""
+    """R5: ĥ = MLP(Z_E + γ · STEncode(F_E)). γ init 0 → starts as R4.5 if MLP loaded."""
 
     def __init__(self, dim: int = 1024, hidden: int = 2048):
         super().__init__()
@@ -174,3 +179,25 @@ def mlp_forward(
             raise ValueError("{} requires f_e".format(type(model).__name__))
         return model(z_e, f_e)
     return model(z_e)
+
+
+def extract_mlp_head_state_dict(blob_or_sd) -> dict:
+    """Pull MLPMapper.net.* weights from an R4.5 / R5 / R6 checkpoint blob or state_dict."""
+    sd = blob_or_sd["model"] if isinstance(blob_or_sd, dict) and "model" in blob_or_sd else blob_or_sd
+    out = {}
+    for k, v in sd.items():
+        if k.startswith("mlp.net."):
+            out[k[len("mlp.") :]] = v  # → net.*
+        elif k.startswith("net."):
+            out[k] = v
+    if not out:
+        raise KeyError("no MLP head weights (net.* / mlp.net.*) in checkpoint")
+    return out
+
+
+def load_mlp_head_from_ckpt(model: nn.Module, ckpt_path: str) -> None:
+    """Copy R4.5 MLP head into model (or model.mlp). Leaves γ / temporal modules untouched."""
+    blob = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    head_sd = extract_mlp_head_state_dict(blob)
+    target = model.mlp if hasattr(model, "mlp") and not isinstance(model, MLPMapper) else model
+    target.load_state_dict(head_sd, strict=True)

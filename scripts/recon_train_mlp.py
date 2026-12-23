@@ -33,6 +33,7 @@ from models.recon_mlp import (  # noqa: E402
     MLP_MODES,
     MLPMapper,
     build_mlp_mapper,
+    load_mlp_head_from_ckpt,
     mlp_forward,
     normalize_mlp_mode,
 )
@@ -90,6 +91,11 @@ def main():
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--val_ratio", type=float, default=0.05)
     p.add_argument("--seed", type=int, default=21)
+    p.add_argument(
+        "--init_mlp_ckpt",
+        default=None,
+        help="R4.5 mlp_best_semantic.pth: copy MLP head into R5/R6 so γ=0 matches R4.5",
+    )
     args = p.parse_args()
 
     mode = normalize_mlp_mode(args.mode)
@@ -135,6 +141,21 @@ def main():
     val_imgs = [image_ids[i] for i in val_idx]
 
     model = build_mlp_mapper(mode).to(device)
+    if args.init_mlp_ckpt:
+        if not os.path.isfile(args.init_mlp_ckpt):
+            raise FileNotFoundError("init_mlp_ckpt not found: {}".format(args.init_mlp_ckpt))
+        load_mlp_head_from_ckpt(model, args.init_mlp_ckpt)
+        logger.info("loaded MLP head from %s (γ / temporal left as init)", args.init_mlp_ckpt)
+        if mode != "mlp" and hasattr(model, "gamma"):
+            # sanity: γ=0 → output equals bare MLP(z_e)
+            with torch.no_grad():
+                z0 = F.normalize(torch.randn(2, 1024), dim=-1).to(device)
+                f0 = torch.randn(2, 6, 25, 10, device=device)
+                a = mlp_forward(model, z0, f0)
+                b = model.mlp(z0)
+                if not torch.allclose(a, b, atol=1e-5):
+                    raise RuntimeError("after init_mlp_ckpt, γ=0 forward != MLP(z_e)")
+                logger.info("verified γ=0 forward == MLP(z_e)")
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
     best_cos = -1.0
     history = []
@@ -190,6 +211,9 @@ def main():
             "seed": args.seed,
             "semantic": sem,
             "gamma": gamma,
+            "init_mlp_ckpt": (
+                os.path.abspath(args.init_mlp_ckpt) if args.init_mlp_ckpt else None
+            ),
         }
         torch.save(blob, os.path.join(out_dir, "mlp_last.pth"))
         if sem["cos_mean"] > best_cos:

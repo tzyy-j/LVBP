@@ -145,7 +145,25 @@ def ensure_split_manifest(
     if split_path and os.path.isfile(split_path):
         man = load_split_manifest(split_path)
         validate_split_manifest(man, image_ids, concepts, subjects)
-        logger.info("loaded+validated split_manifest %s sha256=%s", split_path, fp)
+        man_gb = man.get("group_by")
+        if man_gb is None:
+            raise RuntimeError(
+                "split_manifest missing group_by (path={}). "
+                "Refuse to reuse; recreate with --group_by {}.".format(
+                    split_path, group_by
+                )
+            )
+        if man_gb != group_by:
+            raise RuntimeError(
+                "split_manifest group_by={!r} != requested {!r} (path={}). "
+                "Refuse to reuse; pass a matching manifest or recreate.".format(
+                    man_gb, group_by, split_path
+                )
+            )
+        logger.info(
+            "loaded+validated split_manifest %s group_by=%s sha256=%s",
+            split_path, man_gb, fp,
+        )
         man["_path"] = split_path
         return man
 

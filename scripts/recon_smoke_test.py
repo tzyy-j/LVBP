@@ -141,6 +141,59 @@ def test_manifest_mismatch_rejects():
     print("OK manifest mismatch rejects")
 
 
+def test_ensure_split_group_by_guard():
+    """Existing manifest with wrong/missing group_by must hard-fail."""
+    import logging
+    from recon_train_prior import ensure_split_manifest
+
+    image_ids = ["a/1.jpg", "b/2.jpg", "c/3.jpg", "d/4.jpg"]
+    concepts = ["a", "b", "c", "d"]
+    subjects = [1, 1, 2, 2]
+    tr, va, meta = build_group_split(concepts, val_ratio=0.25, seed=21)
+    base = {
+        "seed": 21,
+        "val_ratio": 0.25,
+        "meta": meta,
+        "train_indices": tr,
+        "val_indices": va,
+        "n_samples": 4,
+        "data_sha256": data_fingerprint(image_ids, concepts, subjects),
+        "ordered_image_ids": image_ids,
+        "ordered_concepts": concepts,
+        "ordered_subjects": subjects,
+    }
+    log = logging.getLogger("smoke_split")
+    log.handlers.clear()
+    log.addHandler(logging.NullHandler())
+    with tempfile.TemporaryDirectory() as td:
+        path = os.path.join(td, "split.json")
+        bad = dict(base, group_by="image")
+        save_split_manifest(path, bad)
+        try:
+            ensure_split_manifest(
+                path, image_ids, concepts, subjects, 0.25, 21, "concept", log
+            )
+            raise AssertionError("expected group_by mismatch")
+        except RuntimeError as e:
+            assert "group_by" in str(e)
+        missing = dict(base)  # no group_by
+        save_split_manifest(path, missing)
+        try:
+            ensure_split_manifest(
+                path, image_ids, concepts, subjects, 0.25, 21, "concept", log
+            )
+            raise AssertionError("expected missing group_by")
+        except RuntimeError as e:
+            assert "group_by" in str(e)
+        ok = dict(base, group_by="concept")
+        save_split_manifest(path, ok)
+        man = ensure_split_manifest(
+            path, image_ids, concepts, subjects, 0.25, 21, "concept", log
+        )
+        assert man["group_by"] == "concept"
+    print("OK ensure_split group_by guard")
+
+
 def test_scheduler_no_silent_fallback():
     try:
         # If diffusers is installed this succeeds; if not, must raise (not SimpleDDPM)
@@ -211,12 +264,14 @@ def test_fixed_val_noise_repro():
 
 
 def test_mlp_r5_r6_forward():
-    """R4.5 / R5 / R6 mappers: shapes, γ=0 → R5/R6 ≈ R4.5, window weights sum to 1."""
+    """R5 flatten encoder (not mean-pool), R6 weights, γ=0 + MLP head inheritance."""
+    import tempfile
     from models.recon_mlp import (
         MLPMapper,
         SpatioTemporalMLP,
         StaticTemporalMLP,
         build_mlp_mapper,
+        load_mlp_head_from_ckpt,
         mlp_forward,
     )
 
@@ -226,24 +281,40 @@ def test_mlp_r5_r6_forward():
     m5 = SpatioTemporalMLP()
     m6 = StaticTemporalMLP()
     with torch.no_grad():
-        h0 = m0(z)
-        # γ=0 → identical residual path into same MLP weights only if MLP shared;
-        # here just check shapes + γ init + static weights.
-        assert list(h0.shape) == [4, 1024]
+        assert list(m0(z).shape) == [4, 1024]
         assert abs(float(m5.gamma)) < 1e-8
         assert abs(float(m6.gamma)) < 1e-8
+        # R5 out is Linear(60*128 → 1024), not mean-pool
+        assert m5.encoder.out.in_features == 60 * 128
         h5 = m5(z, f)
         h6 = m6(z, f)
         assert list(h5.shape) == [4, 1024]
         assert list(h6.shape) == [4, 1024]
         _, w = m6.fusion(f, return_weights=True)
         assert torch.allclose(w.sum(), torch.tensor(1.0), atol=1e-5)
+        # PE distinguishes positions after flatten: zero content + PE → non-constant map
+        f_zero = torch.zeros_like(f)
+        z_t = m5.encoder(f_zero)
+        assert z_t.abs().sum() > 0  # PE path contributes
         for mode in ("mlp", "mlp_st", "mlp_static"):
             m = build_mlp_mapper(mode)
             out = mlp_forward(m, z, f)
             assert list(out.shape) == [4, 1024]
             assert torch.allclose(out.norm(dim=-1), torch.ones(4), atol=1e-4)
-    print("OK mlp R5/R6 forward")
+
+    # Inherit R4.5 MLP head → γ=0 matches MLP(z)
+    with tempfile.TemporaryDirectory() as td:
+        ck = os.path.join(td, "r45.pth")
+        torch.save({"model": m0.state_dict(), "mode": "mlp"}, ck)
+        m5b = SpatioTemporalMLP()
+        load_mlp_head_from_ckpt(m5b, ck)
+        with torch.no_grad():
+            assert torch.allclose(m5b(z, f), m0(z), atol=1e-5)
+        m6b = StaticTemporalMLP()
+        load_mlp_head_from_ckpt(m6b, ck)
+        with torch.no_grad():
+            assert torch.allclose(m6b(z, f), m0(z), atol=1e-5)
+    print("OK mlp R5/R6 forward + init inheritance")
 
 
 def main():
@@ -254,6 +325,7 @@ def main():
     test_val_mse_elementwise()
     test_per_subject_semantic_dedup()
     test_manifest_mismatch_rejects()
+    test_ensure_split_group_by_guard()
     test_scheduler_no_silent_fallback()
     test_fixed_shuffle_perm()
     test_scale32_train_step_shapes()

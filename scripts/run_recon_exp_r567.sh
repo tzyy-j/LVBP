@@ -23,6 +23,8 @@ SEED="${SEED:-21}"
 EPOCHS="${EPOCHS:-100}"
 BS="${BS:-512}"
 LR="${LR:-1e-4}"
+# R4.5 MLP head — required for fair R5/R6 init (γ=0 == R4.5 output)
+R45_CKPT="${R45_CKPT:-logs/recon_exp4/2026-12-17-10-23/R4.5/mlp_best_semantic.pth}"
 # R7 prior scale/clip: R4 showed scale≠1 did not rescue prior; keep R4.1 defaults
 R7_SCALE="${R7_SCALE:-1}"
 R7_CLIP_SAMPLE="${R7_CLIP_SAMPLE:-1}"
@@ -35,10 +37,17 @@ echo "running" > logs/recon_exp_r567/STATUS.txt
 SUMMARY="$BASE/SUMMARY.txt"
 echo "=== Exp-R5/R6/R7 start $(date -Is) GPU=${CUDA_VISIBLE_DEVICES:-?} base=$BASE ===" | tee "$SUMMARY"
 echo "feature_dir=$FEATURE_DIR split=$SPLIT seed=$SEED epochs=$EPOCHS" | tee -a "$SUMMARY"
-echo "R4.5 baseline reference: mlp val_cos≈0.643 (fix as baseline; not retrained here)" | tee -a "$SUMMARY"
+echo "R45_CKPT=$R45_CKPT (MLP head init for R5/R6)" | tee -a "$SUMMARY"
+echo "R4.5 baseline reference: mlp val_cos≈0.643 (fixed; not retrained here)" | tee -a "$SUMMARY"
 
 if [ ! -f "$FEATURE_DIR/eeg_train.pt" ] || [ ! -f "$FEATURE_DIR/image_clip_vit_h.pt" ]; then
   echo "ERROR: missing feature cache under $FEATURE_DIR" | tee -a "$SUMMARY"
+  echo "failed" > logs/recon_exp_r567/STATUS.txt
+  exit 1
+fi
+if [ ! -f "$R45_CKPT" ]; then
+  echo "ERROR: R4.5 MLP ckpt missing: $R45_CKPT" | tee -a "$SUMMARY"
+  echo "Set R45_CKPT=/path/to/mlp_best_semantic.pth" | tee -a "$SUMMARY"
   echo "failed" > logs/recon_exp_r567/STATUS.txt
   exit 1
 fi
@@ -48,7 +57,7 @@ run_mlp() {
   local out="$BASE/$id"
   mkdir -p "$out"
   echo "" | tee -a "$SUMMARY"
-  echo "########## $id mode=$mode $(date -Is) ##########" | tee -a "$SUMMARY"
+  echo "########## $id mode=$mode init_mlp=$R45_CKPT $(date -Is) ##########" | tee -a "$SUMMARY"
   echo "running:$id" > logs/recon_exp_r567/STATUS.txt
   python scripts/recon_train_mlp.py \
     --mode "$mode" \
@@ -60,8 +69,9 @@ run_mlp() {
     --batch_size "$BS" \
     --lr "$LR" \
     --seed "$SEED" \
+    --init_mlp_ckpt "$R45_CKPT" \
     2>&1 | tee "$out/runner.log" | tee -a "$BASE/runner_all.log"
-  grep -E "val_cos=|saved mlp_best|DONE mode=" "$out/train.log" 2>/dev/null | tail -n 8 | tee -a "$SUMMARY" || true
+  grep -E "val_cos=|saved mlp_best|DONE mode=|verified γ" "$out/train.log" 2>/dev/null | tail -n 10 | tee -a "$SUMMARY" || true
 }
 
 # R5: spatiotemporal MLP
