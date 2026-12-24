@@ -63,7 +63,12 @@ Init: Global Head ← R8.2 ckpt (frozen); Local backbone ← R10-A ckpt (frozen)
 Dynamic \(\gamma\): `gamma_scale = softplus_inv(0.01)` so `softplus(gamma_scale)≈0.01`, then \(\gamma_t=\sigma(\mathrm{MLP}_\gamma(e_t))\cdot\mathrm{softplus}(\texttt{gamma\_scale})\).  
 Static \(\gamma\): parameter `0.01` directly.  
 **R12.4-A:** do not retrain — `--clone_from` R12.3 `model_best_semantic.pth`, then force \(\gamma_t=0\) at forward.  
-Generate: cache \(h_g,F'_E\) once; each step only `fuse_cached` / DynamicCond.
+Generate: cache \(h_g,F'_E\) once; each step only `fuse_cached` / DynamicCond.  
+
+Smoke (`recon_smoke_test_r12.py`):
+- γ softplus-inv init; fuse_cached; modes / 4a / 4b.
+- **Real** `generate_ip_adapter_embeds` + FakeUNet (4 calls, embeds updated before each UNet).
+- Scheduler via `DiffusionPipeline.from_pretrained(SDXL_TURBO_PATH)` (same as generator), not a hard-coded Euler class.
 
 ---
 
