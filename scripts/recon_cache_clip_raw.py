@@ -39,13 +39,21 @@ def main():
     )
     p.add_argument("--batch_size", type=int, default=32)
     p.add_argument(
+        "--device",
+        default="cpu",
+        help="cpu recommended offline (ViT-H OOM risk on busy GPUs); or cuda",
+    )
+    p.add_argument(
         "--keys_from",
         default=None,
         help="eeg_train.pt and/or existing image_clip_vit_h.pt to collect keys",
     )
     args = p.parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if args.device == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("cuda requested but not available")
+    device = torch.device(args.device)
+    print("device={} batch_size={}".format(device, args.batch_size))
     data_path = os.path.join(os.path.dirname(ROOT), "data", "things-eeg")
     image_root = os.path.join(data_path, "image_set")
 

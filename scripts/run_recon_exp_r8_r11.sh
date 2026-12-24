@@ -39,13 +39,35 @@ if [ ! -f "$FEATURE_DIR/eeg_train.pt" ]; then
   exit 1
 fi
 
-if [ "$RUN_CLIP_RAW" = "1" ] && [ ! -f "$FEATURE_DIR/image_clip_vit_h_raw.pt" ]; then
-  echo "########## CLIP raw cache $(date -Is) ##########" | tee -a "$SUMMARY"
-  python scripts/recon_cache_clip_raw.py --out_dir "$FEATURE_DIR" \
+# CLIP raw for R8.2/R8.3 MSE. Prefer existing raw/norms; else extract on CPU (avoid GPU OOM).
+CLIP_DEVICE="${CLIP_DEVICE:-cpu}"
+CLIP_BS="${CLIP_BS:-8}"
+if [ ! -f "$FEATURE_DIR/image_clip_vit_h_raw.pt" ] && [ ! -f "$FEATURE_DIR/image_clip_vit_h_raw_norms.pt" ]; then
+  if [ "${RUN_CLIP_RAW:-1}" = "0" ]; then
+    echo "ERROR: no raw CLIP / norms; set RUN_CLIP_RAW=1 (CPU extract) or provide sidecar" | tee -a "$SUMMARY"
+    echo "failed" > logs/recon_exp_r8_r11/STATUS.txt
+    exit 1
+  fi
+  echo "########## CLIP raw cache on ${CLIP_DEVICE} bs=${CLIP_BS} $(date -Is) ##########" | tee -a "$SUMMARY"
+  echo "OPEN_CLIP_VIT_H=${OPEN_CLIP_VIT_H:-'(auto-search)'}" | tee -a "$SUMMARY"
+  # Hide GPUs during CPU extract so OpenCLIP cannot land on a busy card
+  set +e
+  CUDA_VISIBLE_DEVICES= python scripts/recon_cache_clip_raw.py \
+    --out_dir "$FEATURE_DIR" \
+    --device "$CLIP_DEVICE" \
+    --batch_size "$CLIP_BS" \
     2>&1 | tee -a "$BASE/clip_raw.log" | tee -a "$SUMMARY"
+  clip_rc=${PIPESTATUS[0]}
+  set -e
+  if [ "$clip_rc" -ne 0 ]; then
+    echo "ERROR: CLIP raw extract failed rc=$clip_rc (see $BASE/clip_raw.log). Set OPEN_CLIP_VIT_H to ViT-H safetensors." | tee -a "$SUMMARY"
+    echo "failed" > logs/recon_exp_r8_r11/STATUS.txt
+    exit 1
+  fi
 fi
 if [ ! -f "$FEATURE_DIR/image_clip_vit_h_raw.pt" ] && [ ! -f "$FEATURE_DIR/image_clip_vit_h_raw_norms.pt" ]; then
-  echo "ERROR: need raw CLIP or norms sidecar" | tee -a "$SUMMARY"
+  echo "ERROR: need raw CLIP or norms sidecar after extract" | tee -a "$SUMMARY"
+  echo "Hint: ls logs/recon_cache/features/image_clip_vit_h* ; export OPEN_CLIP_VIT_H=/workspace/jwy/pretrained/hf_cache/models--laion--CLIP-ViT-H-14-laion2b_s32b_b79k/snapshots/main/open_clip_model.safetensors" | tee -a "$SUMMARY"
   echo "failed" > logs/recon_exp_r8_r11/STATUS.txt
   exit 1
 fi

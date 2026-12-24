@@ -24,9 +24,10 @@ if [ -f "$BASE/SUMMARY.txt" ]; then
   echo ""
 fi
 
-python - <<PY
-import json, os, glob, re
-base = r"""$BASE"""
+export SHOW_R8_BASE="$BASE"
+python - <<'PY'
+import json, os, re, glob as G
+base = os.environ["SHOW_R8_BASE"]
 ORDER = ["R8.1","R8.2","R8.3","R9","R10-A","R10-B","R10-C","R10-D","R11"]
 
 def finished(d, cfg):
@@ -86,16 +87,13 @@ if rows:
     best=max(rows,key=lambda x:x[1])
     print("feature-level leader:", best[0], "cos=", best[1], "dir=", best[2])
 
-# R10-D SDXL metrics if present (prefer matching stamp)
-import glob as G
-stamp = os.path.basename(base.rstrip("/\\"))
+stamp = os.path.basename(base.rstrip("/"))
 cands = []
 for pat in (
-    "logs/recon_sdxl_r10d/{}/**/metrics_summary.csv".format(stamp),
     "logs/recon_sdxl_r10d/{}/metrics_summary.csv".format(stamp),
     "logs/recon_sdxl_r10d/*/metrics_summary.csv",
 ):
-    cands.extend(sorted(G.glob(pat, recursive=True), reverse=True))
+    cands.extend(sorted(G.glob(pat), reverse=True))
 seen = set()
 for p in cands:
     if p in seen:

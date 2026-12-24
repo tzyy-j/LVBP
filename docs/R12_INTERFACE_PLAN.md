@@ -1,137 +1,97 @@
-# R12 Interface Alignment Plan
+# R12 Interface & Experiment Plan (implemented)
 
-**Goal:** Global EEG \(h_g\) as fixed semantic base + 6-window \(F'_E\) as **per-SDXL-step** residual condition via IP-Adapter.  
-**Do not** revive ATM-style diffusion prior.  
-**R10-A/B/C** stay feature-level controls; **R12.3** is the full dynamic rebuild.
+**Hypothesis:** Global EEG \(h_g\) supplies stable image semantics; six-window local EEG supplies **denoising-step–dependent** residual via IP-Adapter.  
+**Non-goals:** no diffusion prior; no SDXL finetune; do not overwrite R1–R11 logs/ckpts.
 
----
+Core formula:
 
-## 1. Tensor contract (reuse current cache + R10 encoder)
-
-| Symbol | Shape | Source today | R12 role |
-|--------|-------|--------------|----------|
-| `F_E` | `(B,6,25,10)` | `eeg_*.pt` cache | Input to Global-Local Transformer |
-| `Z_E` (encoder) | `(B,512)` | R10 `encode()` CLS | Global branch before CLIP head |
-| `F'_E` | `(B,6,512)` | R10 residual windows | Keys/Values for step-wise attn |
-| `h_g` | `(B,1024)` | `MLP_g(Z_E)` / `fuse.head(Z_E)` | Fixed IP-Adapter base |
-| `Z_{L,t}` | `(B,512)` | `Attn(t, F'_E)` **new** | Step-local pool |
-| `h_{L,t}` | `(B,1024)` | `MLP_L(Z_{L,t})` **new** | Local residual in CLIP space |
-| `h_t` | `(B,1024)` | `h_g + γ_t · h_{L,t}` | **Per-step** IP-Adapter embed |
-
-Notes:
-
-- Cached Stage1 `z_e` is already `(B,1024)` L2 CLIP-aligned; R10 **replaces** that path for reconstruction with CLS@512 → head@1024. Keep Stage1 encoder frozen; only train temporal + heads.
-- Image side stays current MultiFreq+D2 cache (doc “⑨” policy = fixed image tower; do **not** retrain retrieval in R12).
-- Prefer `image_clip_vit_h_raw.pt` for MSE losses (R8); never fake `*32`.
+\[
+h_t = h_g + \gamma_t\, h_{L,t}
+\]
 
 ---
 
-## 2. What current SDXL code does (gap)
+## 1. Tensor contract
 
-### Stock path (`recon_sdxl_generator.Generator4Embeds`)
+| Symbol | Shape | Source | Role |
+|--------|-------|--------|------|
+| \(Z_E\) | `(B,1024)` | Stage1 cache `eeg_*.pt` **z_e** | Global input (same as R8.2) |
+| \(F_E\) | `(B,6,25,10)` | Stage1 cache **f_e** | Local raw windows |
+| \(F'_E\) | `(B,6,512)` | R10 `encode()` residual windows | Local tokens (not R10 CLS) |
+| \(h_g\) | `(B,1024)` | R8.2 `MLPFromZE` / Global Head | Fixed IP base |
+| \(h_{L,t}\) | `(B,1024)` | `DynamicCond` | Local residual |
+| \(h_t\) | `(B,1024)` | \(h_g+\gamma_t h_{L,t}\) | Per-step IP-Adapter (L2 at inject) |
 
-1. Build `emb` once: `(B,1,1024)`.
-2. Call `pipe(..., ip_adapter_image_embeds=[emb])` once.
-3. Embeddings stay **constant** for all Turbo steps (default 4).
+**Critical:** Global branch must **not** use R10 Transformer CLS as \(Z_E\).
 
-### Custom loop (`models/recon_sdxl_pipeline.py`)
+CLIP targets: same as R8.2 — `image_clip_vit_h_raw.pt` for MSE (never fake `*32`).
 
-Denoise loop already passes `added_cond_kwargs["image_embeds"]` **every** UNet call:
+Default Turbo timesteps (training + diagnostics): `(999, 749, 499, 249)`.
+
+---
+
+## 2. Experiments
+
+| Exp | Global MLP | Local \(F'_E\) | Time-step attn | Residual |
+|-----|------------|----------------|----------------|----------|
+| R12.1 | ✓ (R8.2) | ✗ | ✗ | \(h_t=h_g\) |
+| R12.2 | ✓ | ✓ | ✗ (static) | \(h_g+\gamma h_L\) |
+| R12.3 | ✓ | ✓ | ✓ dynamic Q(t) | \(h_g+\gamma_t h_{L,t}\) |
+| R12.4-A | ✓ | ✓ (present) | ✓ but \(\gamma_t=0\) | \(=h_g\) |
+| R12.4-B | ✓ | ✓ | fixed Q (no t) | static residual |
+
+Evidence chain (paper): R12.2>R12.1 → local helps; R12.3>R12.2 → dynamics help; R12.4-A≈R12.1 → residual used; R12.4-B≺R12.3 → gain from \(t\)-conditioning.
+
+---
+
+## 3. Code map
+
+| File | Role |
+|------|------|
+| `models/recon_dynamic_cond.py` | `DynamicCond`, `R12Model`, pack helpers |
+| `models/recon_temporal.py` | R10 backbone reused via `encode()` only |
+| `models/recon_sdxl_pipeline.py` | `ip_adapter_embeds_fn` **per denoise step** |
+| `scripts/recon_sdxl_generator.py` | `generate_dynamic` + `enable_custom_ip_loop` |
+| `scripts/recon_train_r12.py` | Feature-level train / R12.1 export |
+| `scripts/recon_generate_r12.py` | Unified SDXL generate + step diagnostics |
+| `scripts/recon_smoke_test_r12.py` | Shapes / γ=0 / t-invariance |
+| `scripts/run_recon_exp_r12.sh` | Feature runner |
+| `scripts/run_recon_sdxl_r12.sh` | SDXL runner |
+| `scripts/show_recon_exp_r12_results.sh` | Feature table |
+
+Init: Global Head ← R8.2 ckpt (frozen); Local backbone ← R10-A ckpt (frozen); `γ` init `0.01`; train `DynamicCond` only (MSE to raw CLIP).  
+**R12.4-A:** do not retrain — `--clone_from` R12.3 `model_best_semantic.pth`, then force \(\gamma_t=0\) at forward.
+
+---
+
+## 4. SDXL step loop (required)
+
+Do **not** use stock one-shot `ip_adapter_image_embeds` for R12.3.
 
 ```text
-for i, t in enumerate(timesteps):
-    added_cond_kwargs["image_embeds"] = [image_embeds]  # currently fixed tensor
-    noise_pred = self.unet(..., added_cond_kwargs=added_cond_kwargs)
+h_g = global_head(Z_E)          # once
+for i, t in enumerate(scheduler_timesteps):  # real Turbo t
+    h_L,t, γ_t, attn = DynamicCond(F'_E, t)
+    h_t = h_g + γ_t * h_L,t
+    added_cond_kwargs["image_embeds"] = [pack(h_t)]  # (B,1024) list
+    unet(...)
 ```
 
-IP-Adapter attn processors read `image_embeds` from `added_cond_kwargs` on **each** forward.  
-→ **Per-step update is possible** by recomputing `image_embeds = h_t` inside that loop before `unet(...)`.
-
-**Gap:** no module computes `h_t = f(h_g, F'_E, t)` yet; R10-D `generate_dual` only blends once.
+Turbo: `guidance_scale=0.0`, empty text, same `sdxl_seed` protocol as R4.5/R10-D.
 
 ---
 
-## 3. Recommended engineering path (minimal surface)
+## 5. Diagnostics (required before claiming dynamics)
 
-### A. New module `models/recon_dynamic_cond.py` (not prior)
+Per step: scheduler `t`, attn `(6,)`, \(\|h_g\|\), \(\|h_{L,t}\|\), \(\gamma_t\), \(\|\gamma_t h_{L,t}\|/\|h_g\|\), cos\((h_t,h_g)\), pairwise cos across steps.
 
-```text
-TimeEmbed(t) → Q
-F'_E → K,V
-Z_L,t = Attn
-h_L,t = MLP_L(Z_L,t)
-γ_t = softplus(MLP_γ(e_t)) or sigmoid  # init small
-h_t = normalize(h_g + γ_t * h_L,t)     # optional L2 for IP-Adapter
-```
-
-Also return `attn_weights (B,6)` for diagnostics.
-
-### B. Generator API
-
-```text
-generate_dynamic(h_g, f_prime, cond_module, steps=4, ...)
-  for t in timesteps:
-      h_t, attn = cond_module(h_g, f_prime, t)
-      added_cond_kwargs["image_embeds"] = [pack(h_t)]  # (B,1,1024) or CFG pair
-      unet(...)
-```
-
-Prefer extending **custom** `recon_sdxl_pipeline` loop (already step-explicit) over hacking stock `__call__` + `callback_on_step_end` (callbacks do not cleanly rewrite IP embeds in all Diffusers versions).
-
-### C. CFG / Turbo
-
-Current Turbo path uses `guidance_scale=0.0` → **no** neg/pos cat. Keep that for R12.1–R12.3 so `image_embeds` stays `(B,1024)` / `(B,1,1024)` without zero-neg concat complexity.
-
-### D. Shape rule (unchanged)
-
-Always feed IP-Adapter `(B, 1, 1024)` via `_as_ip_adapter_embeds` (or squeezed `(B,1024)` then list-wrap as pipeline expects). Never bare `(1024,)`.
+If attn identical across steps or residual≈0 → do not claim dynamic scheduling.
 
 ---
 
-## 4. Experiment map → code modes
+## 6. Run order
 
-| Exp | Formula | SDXL? | Code hook |
-|-----|---------|-------|-----------|
-| R12.1 | `h = h_g` | Yes (once) | existing `generate(h_g)` |
-| R12.2 | `h = h_g + γ MLP(AttnPool(F'_E))` static | Yes (once) | like R10-C / dual blend |
-| R12.3 | `h_t = h_g + γ_t MLP(Attn(F'_E,t))` | Yes (**per step**) | `generate_dynamic` |
-| R12.4a | force `γ_t=0` | Yes | ablate |
-| R12.4b | replace Attn(t) by AttnPool (no t) | Yes | ablate |
-| R10-A/B/C | feature Cos/MSE only | No | keep `recon_train_temporal` |
-
-Shared: same `F'_E` encoder ckpt, same `noise_manifest` / SDXL seeds, same Turbo steps.
-
----
-
-## 5. Training (feature-level first)
-
-1. Freeze Stage1 EEG encoder; train R10-style Global-Local Transformer + `MLP_g`.
-2. Train `DynamicCond` with targets on **unit** CLIP (`z_i_norm`) and/or raw MSE (R8 winner).
-3. Multi-t supervision: sample several `t` per batch; optional diversity penalty on attn across `t` (later).
-4. Select by val Cos of `h_g` and of `h_t` (mean over t); gate SDXL on R12.3 only after feature + attn-dynamics checks.
-
-Diagnostics (required before claiming “dynamic works”):
-
-- `attn(t)` heatmap over 6 windows vs step index  
-- `‖γ_t h_{L,t}‖ / ‖h_g‖`  
-- cos(`h_t`, `h_g`) and cos(`h_t`, `Z_I`)  
-- R12.3 vs R12.1 / R12.2 MindEye table  
-
----
-
-## 6. Explicit non-goals this round
-
-- No new diffusion prior (`recon_prior.py` modes).  
-- No full SDXL for R10-A/B/C.  
-- No changing MultiFreq image tower mid-ablation.  
-- No assuming early/late windows map to fixed denoising phases a priori.
-
----
-
-## 7. Implementation order (after this plan is approved)
-
-1. `DynamicCond` module + unit tests (shapes, γ init≈0, attn sums to 1).  
-2. `generate_dynamic` on custom pipeline loop.  
-3. Train script `recon_train_r12.py` (12.1 feature / 12.2 static / 12.3 dynamic).  
-4. `run_recon_exp_r12.sh` + diagnose attn dumps.  
-5. SDXL only for 12.1 / 12.2 / 12.3 (+ 12.4 ablations).
+1. Smoke: `python scripts/recon_smoke_test_r12.py`
+2. Feature: `bash scripts/run_recon_exp_r12.sh`
+3. Read diag / `show_recon_exp_r12_results.sh`
+4. Subject-1 few images → Subject-1 full → 10 subjects only for winners

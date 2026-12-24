@@ -125,3 +125,42 @@ class Generator4Embeds:
         if mode == "scale_blend":
             self.pipe.set_ip_adapter_scale(1.0)
         return out.images[0]
+
+    def enable_custom_ip_loop(self):
+        """Bind models.recon_sdxl_pipeline.generate_ip_adapter_embeds (per-step embeds)."""
+        from models.recon_sdxl_pipeline import generate_ip_adapter_embeds
+
+        self.pipe.generate_ip_adapter_embeds = generate_ip_adapter_embeds.__get__(
+            self.pipe
+        )
+        self._custom_ip_loop = True
+
+    @torch.no_grad()
+    def generate_dynamic(
+        self,
+        cond_fn,
+        text_prompt: str = "",
+        generator=None,
+        step_diagnostics: list = None,
+    ):
+        """R12: cond_fn(step_i, t) -> (B,1024) or (B,1,1024); updates each denoise step.
+
+        Requires enable_custom_ip_loop() first (uses custom generate_ip_adapter_embeds).
+        """
+        if not getattr(self, "_custom_ip_loop", False):
+            self.enable_custom_ip_loop()
+
+        def _fn(i, t):
+            h = cond_fn(i, t)
+            return _as_ip_adapter_embeds(h, self.device, self.dtype).squeeze(1)
+
+        diag = step_diagnostics if step_diagnostics is not None else []
+        out = self.pipe.generate_ip_adapter_embeds(
+            prompt="" if not text_prompt else text_prompt,
+            ip_adapter_embeds_fn=_fn,
+            step_diagnostics=diag,
+            num_inference_steps=self.num_inference_steps,
+            guidance_scale=0.0,
+            generator=generator,
+        )
+        return out.images[0]

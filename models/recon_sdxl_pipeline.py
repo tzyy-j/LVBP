@@ -24,6 +24,8 @@ def generate_ip_adapter_embeds(
     negative_pooled_prompt_embeds: Optional[torch.FloatTensor] = None,
     ip_adapter_image: Optional[PipelineImageInput] = None,
     ip_adapter_embeds: Optional[torch.FloatTensor] = None,
+    ip_adapter_embeds_fn: Optional[Callable] = None,
+    step_diagnostics: Optional[list] = None,
     output_type: Optional[str] = "pil",
     return_dict: bool = True,
     cross_attention_kwargs: Optional[Dict[str, Any]] = None,
@@ -310,6 +312,7 @@ def generate_ip_adapter_embeds(
     add_text_embeds = add_text_embeds.to(device)
     add_time_ids = add_time_ids.to(device).repeat(batch_size * num_images_per_prompt, 1)
 
+    image_embeds = None
     if ip_adapter_image is not None:
         image_embeds, negative_image_embeds = self.encode_image(ip_adapter_image, device, num_images_per_prompt)
         if self.do_classifier_free_guidance:
@@ -327,6 +330,7 @@ def generate_ip_adapter_embeds(
             negative_image_embeds = torch.zeros_like(image_embeds)
             image_embeds = torch.cat([negative_image_embeds, image_embeds])
             image_embeds = image_embeds.to(device)
+    # ip_adapter_embeds_fn alone is OK — embeds filled inside the denoise loop (R12)
 
     # 8. Denoising loop
     num_warmup_steps = max(len(timesteps) - num_inference_steps * self.scheduler.order, 0)
@@ -365,7 +369,32 @@ def generate_ip_adapter_embeds(
 
             # predict the noise residual
             added_cond_kwargs = {"text_embeds": add_text_embeds, "time_ids": add_time_ids}
-            if ip_adapter_image is not None or ip_adapter_embeds is not None:
+            # R12: recompute IP-Adapter embeds each step from real scheduler t
+            if ip_adapter_embeds_fn is not None:
+                step_emb = ip_adapter_embeds_fn(i, t)
+                if not torch.is_tensor(step_emb):
+                    raise TypeError("ip_adapter_embeds_fn must return a Tensor")
+                step_emb = step_emb.to(device=device, dtype=prompt_embeds.dtype)
+                if step_emb.ndim == 1:
+                    step_emb = step_emb.unsqueeze(0)
+                elif step_emb.ndim == 3 and step_emb.shape[1] == 1:
+                    step_emb = step_emb.squeeze(1)
+                if self.do_classifier_free_guidance:
+                    step_emb = torch.cat([torch.zeros_like(step_emb), step_emb], dim=0)
+                image_embeds = step_emb
+                if step_diagnostics is not None:
+                    step_diagnostics.append(
+                        {
+                            "step": int(i),
+                            "t": int(t.detach().item()) if torch.is_tensor(t) else int(t),
+                            "emb_norm": float(step_emb.float().norm(dim=-1).mean().cpu()),
+                        }
+                    )
+            if (
+                ip_adapter_image is not None
+                or ip_adapter_embeds is not None
+                or ip_adapter_embeds_fn is not None
+            ):
                 # newer diffusers IP-Adapter processors expect a list (one tensor per adapter)
                 if isinstance(image_embeds, list):
                     added_cond_kwargs["image_embeds"] = image_embeds

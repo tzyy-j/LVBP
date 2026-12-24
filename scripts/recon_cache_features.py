@@ -125,18 +125,69 @@ def extract_eeg_for_subject(model, eeg, keys, device, batch_size=64, subject=Non
     }
 
 
+def _find_open_clip_vit_h_weight(workspace_root: str):
+    """Search local ViT-H-14 weights (offline). Env OPEN_CLIP_VIT_H overrides."""
+    env = os.environ.get("OPEN_CLIP_VIT_H", "").strip()
+    cands = []
+    if env:
+        cands.append(env)
+    # common layouts: <ws>/pretrained/... and <repo>/../pretrained/...
+    for root in (
+        workspace_root,
+        os.path.dirname(workspace_root),
+        os.path.join(workspace_root, "LVBP12.8"),
+        os.path.dirname(os.path.abspath(__file__)),
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    ):
+        cands.extend([
+            os.path.join(root, "pretrained", "open_clip", "ViT-H-14", "open_clip_pytorch_model.bin"),
+            os.path.join(root, "pretrained", "open_clip", "ViT-H-14", "open_clip_model.safetensors"),
+            os.path.join(root, "pretrained", "CLIP-ViT-H-14-laion2B-s32B-b79K", "open_clip_pytorch_model.bin"),
+            os.path.join(root, "pretrained", "laion", "CLIP-ViT-H-14-laion2B-s32B-b79K", "open_clip_pytorch_model.bin"),
+        ])
+    # HF hub cache (already downloaded once)
+    hf = os.environ.get("HF_HOME") or os.path.join(os.path.expanduser("~"), ".cache", "huggingface")
+    hub = os.path.join(hf, "hub")
+    if os.path.isdir(hub):
+        for name in os.listdir(hub):
+            if "CLIP-ViT-H-14" not in name and "ViT-H-14" not in name:
+                continue
+            snap = os.path.join(hub, name, "snapshots")
+            if not os.path.isdir(snap):
+                continue
+            for sid in os.listdir(snap):
+                d = os.path.join(snap, sid)
+                for fname in (
+                    "open_clip_pytorch_model.bin",
+                    "open_clip_model.safetensors",
+                    "pytorch_model.bin",
+                ):
+                    cands.append(os.path.join(d, fname))
+    for p in cands:
+        if p and os.path.isfile(p):
+            return os.path.abspath(p)
+    return None
+
+
 def get_open_clip_vit_h(workspace_root: str, device):
     import open_clip
 
-    local = os.path.join(
-        workspace_root, "pretrained", "open_clip", "ViT-H-14", "open_clip_pytorch_model.bin"
-    )
-    if os.path.isfile(local):
+    local = _find_open_clip_vit_h_weight(workspace_root)
+    if local is not None:
+        print("open_clip ViT-H-14 local weight:", local)
         model, _, preprocess = open_clip.create_model_and_transforms(
             "ViT-H-14", pretrained=local
         )
     else:
+        if os.environ.get("HF_HUB_OFFLINE") == "1" or os.environ.get("TRANSFORMERS_OFFLINE") == "1":
+            raise FileNotFoundError(
+                "No local OpenCLIP ViT-H-14 weight found and HF offline is on.\n"
+                "Set OPEN_CLIP_VIT_H=/path/to/open_clip_pytorch_model.bin\n"
+                "or place it at <workspace>/pretrained/open_clip/ViT-H-14/\n"
+                "Search: find /workspace -name 'open_clip_pytorch_model.bin' 2>/dev/null | head"
+            )
         # fallback: laion2b (needs download once)
+        print("WARNING: downloading open_clip ViT-H-14 laion2b ...")
         model, _, preprocess = open_clip.create_model_and_transforms(
             "ViT-H-14", pretrained="laion2b_s32b_b79k"
         )
