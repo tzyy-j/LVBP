@@ -295,6 +295,7 @@ class ClipLoss(nn.Module):
 
 
 def get_test_accu(model, params, test_dataloader, device):
+    """In-batch retrieval metrics. 2-way uses fixed offset +1 (deterministic)."""
 
     total = 0
     top1 = 0
@@ -307,14 +308,13 @@ def get_test_accu(model, params, test_dataloader, device):
     with torch.no_grad():
         for i, data in enumerate(test_dataloader):
             teeg = data['eeg'].to(device)
-            tfea = model(teeg)
-            tfea = tfea / tfea.norm(dim=-1, keepdim=True)
+            tfea = F.normalize(model(teeg), dim=-1)
             if use_clip:
                 embed = data['clip'].to(device)
             else:
                 img_list = torch.cat([data[k][:, None].to(device) for k in params['blur_level']], 1)
                 embed = model.get_image_feature(img_list)
-            embed = embed / embed.norm(dim=-1, keepdim=True)
+            embed = F.normalize(embed, dim=-1)
             similarity = tfea @ embed.transpose(-1, -2)
             _, indices = similarity.topk(5)
             indices = indices.cpu().detach()
@@ -323,12 +323,12 @@ def get_test_accu(model, params, test_dataloader, device):
             top1 += (label[:, None] == indices[:, :1]).sum()
             top3 += (label[:, None].expand(-1, 3) == indices[:, :3]).any(1).sum()
             top5 += (label[:, None].expand(-1, 5) == indices).any(1).sum()
-            # 2-way: correct vs one random incorrect gallery item
+            # Deterministic 2-way: correct vs gallery item at index (i+1) % B
             B = teeg.shape[0]
             if B >= 2:
-                neg = (torch.arange(B) + torch.randint(1, B, (B,))) % B
-                diag = similarity.diag().cpu()
-                two_way += (diag > similarity[torch.arange(B), neg].cpu()).sum()
+                neg = (torch.arange(B, device=similarity.device) + 1) % B
+                diag = similarity.diag()
+                two_way += (diag > similarity[torch.arange(B, device=similarity.device), neg]).sum().cpu()
             else:
                 two_way += B
             total += teeg.shape[0]
@@ -345,6 +345,10 @@ def train(params,logger):
     base_path = params['data_path']
     print(base_path)
     use_clip = params.get('image_supervise', 'multifreq') == 'clip'
+    # CLIP-style temperature: logit_scale = 1 / tau  (default tau=0.07)
+    contrastive_temp = float(params.get('contrastive_temp', 0.07))
+    logit_scale = 1.0 / max(contrastive_temp, 1e-8)
+    normalize_embeds = bool(params.get('normalize_embeds', True))
 
     train_dataset,val_dataset,test_dataset = get_dataset(
         base_path, params['sub'], params['cross_subject'], params['select_chs'],
@@ -389,15 +393,19 @@ def train(params,logger):
 
     criterion = ClipLoss()
 
-    best_test_accu = 0
-    best_val_accu = 0
+    best_val_accu = -1.0
+    select_model = None
 
-    saved_metirc = {}
+    saved_metirc = {
+        'contrastive_temp': contrastive_temp,
+        'logit_scale': logit_scale,
+        'normalize_embeds': normalize_embeds,
+    }
     loss_points = []
-    accu_points_top1 = []
-    accu_points_top3 = []
-    accu_points_top5 = []
-    accu_points_2way = []
+    val_points_top1 = []
+    val_points_top3 = []
+    val_points_top5 = []
+    val_points_2way = []
 
     for e in range(params['epoch']):
         model.train()
@@ -416,7 +424,6 @@ def train(params,logger):
                     x = lam * x + (1 - lam) * x[rand_index]
                     img_f = lam * img_f + (1 - lam) * img_f[rand_index]
                 eeg_f = model(x)
-                img_f = img_f / img_f.norm(dim=-1, keepdim=True).clamp_min(1e-6)
             else:
                 img_list = torch.cat([data[k][:,None].to(device) for k in params['blur_level']],1)
                 if params['mixup'] == True:
@@ -426,9 +433,13 @@ def train(params,logger):
                     img_list = lam * img_list + (1 - lam)*img_list[rand_index]
                 eeg_f  = model(x)
                 img_f  = model.get_image_feature(img_list)
-                img_f  = img_f    / img_f.norm(dim=-1, keepdim=True)
 
-            eeg_loss, img_loss = criterion(eeg_f, img_f,1)
+            # Train / eval use the same cosine space (L2 both sides + temperature)
+            if normalize_embeds:
+                eeg_f = F.normalize(eeg_f, dim=-1)
+                img_f = F.normalize(img_f, dim=-1)
+
+            eeg_loss, img_loss = criterion(eeg_f, img_f, logit_scale)
             loss = (eeg_loss.mean() + img_loss.mean() ) / 2
 
             loss.backward()
@@ -440,51 +451,61 @@ def train(params,logger):
         train_loss = all_loss/step
         loss_points.append(train_loss.detach().cpu().numpy())
 
+        # Val-only during training (no per-epoch Test peek → stricter isolation)
         model.eval()
-        val_top1_acc, val_top3_acc, val_top5_acc, val_2way = get_test_accu(model,params,val_loader,device)
-        test_top1_acc, test_top3_acc, test_top5_acc, test_2way = get_test_accu(model,params,test_loader,device)
-        accu_points_top1.append(test_top1_acc)
-        accu_points_top3.append(test_top3_acc)
-        accu_points_top5.append(test_top5_acc)
-        accu_points_2way.append(test_2way)
+        val_top1_acc, val_top3_acc, val_top5_acc, val_2way = get_test_accu(
+            model, params, val_loader, device)
+        val_points_top1.append(val_top1_acc)
+        val_points_top3.append(val_top3_acc)
+        val_points_top5.append(val_top5_acc)
+        val_points_2way.append(val_2way)
 
-        # model selsect by validation set
         if best_val_accu < val_top1_acc:
             select_model = copy.deepcopy(model.state_dict())
             best_val_accu = val_top1_acc
-            saved_metirc['test_top1_acc'] = test_top1_acc
-            saved_metirc['test_top3_acc'] = test_top3_acc
-            saved_metirc['test_top5_acc'] = test_top5_acc
-            saved_metirc['test_2way_acc'] = test_2way
-
-        # model with best test accuracy
-        if best_test_accu < test_top1_acc:
-            best_test_accu = test_top1_acc
-            best_model = copy.deepcopy(model.state_dict())
-            saved_metirc['best_test_top1_acc'] = test_top1_acc
-            saved_metirc['best_test_top3_acc'] = test_top3_acc
-            saved_metirc['best_test_top5_acc'] = test_top5_acc
-            saved_metirc['best_test_2way_acc'] = test_2way
-
+            saved_metirc['val_top1_acc'] = val_top1_acc
+            saved_metirc['val_top3_acc'] = val_top3_acc
+            saved_metirc['val_top5_acc'] = val_top5_acc
+            saved_metirc['val_2way_acc'] = val_2way
+            saved_metirc['select_epoch'] = e
 
         logger.info(
             'VAL  EMBED:  epoch:{},train_loss:{:.3},top_1_acc:{:.3},top_3_acc:{:.3},'
             'top_5_acc:{:.3},two_way:{:.3}'.format(
                 e, train_loss, val_top1_acc, val_top3_acc, val_top5_acc, val_2way))
-        logger.info(
-            'TEST EMBED:  epoch:{},train_loss:{:.3},top_1_acc:{:.3},top_3_acc:{:.3},'
-            'top_5_acc:{:.3},two_way:{:.3}'.format(
-                e, train_loss, test_top1_acc, test_top3_acc, test_top5_acc, test_2way))
+
+    if select_model is None:
+        select_model = copy.deepcopy(model.state_dict())
+        best_val_accu = val_points_top1[-1] if val_points_top1 else 0.0
 
     saved_metirc['train_loss_points'] = loss_points
-    saved_metirc['test_top1_acc_points'] = accu_points_top1
-    saved_metirc['test_top3_acc_points'] = accu_points_top3
-    saved_metirc['test_top5_acc_points'] = accu_points_top5
-    saved_metirc['test_2way_acc_points'] = accu_points_2way
+    saved_metirc['val_top1_acc_points'] = val_points_top1
+    saved_metirc['val_top3_acc_points'] = val_points_top3
+    saved_metirc['val_top5_acc_points'] = val_points_top5
+    saved_metirc['val_2way_acc_points'] = val_points_2way
+    saved_metirc['best_val_top1_acc'] = best_val_accu
 
-    # save model
-    torch.save(select_model, os.path.join(params['save_path'], '{}_subject{}_select.pth'.format(params["net_name"],params['sub'])))
-    torch.save(best_model, os.path.join(params['save_path'], '{}_subject{}_best.pth'.format(params["net_name"],params['sub'])))
+    # Save val-selected ckpt only (no test-selected best.pth)
+    select_path = os.path.join(
+        params['save_path'],
+        '{}_subject{}_select.pth'.format(params["net_name"], params['sub']),
+    )
+    torch.save(select_model, select_path)
+
+    # Final Test once on select.pth
+    model.load_state_dict(select_model)
+    model.eval()
+    test_top1_acc, test_top3_acc, test_top5_acc, test_2way = get_test_accu(
+        model, params, test_loader, device)
+    saved_metirc['test_top1_acc'] = test_top1_acc
+    saved_metirc['test_top3_acc'] = test_top3_acc
+    saved_metirc['test_top5_acc'] = test_top5_acc
+    saved_metirc['test_2way_acc'] = test_2way
+    logger.info(
+        'TEST (select.pth once): top_1={:.3},top_3={:.3},top_5={:.3},two_way={:.3} '
+        '(val_top1={:.3}, select_epoch={})'.format(
+            test_top1_acc, test_top3_acc, test_top5_acc, test_2way,
+            best_val_accu, saved_metirc.get('select_epoch', -1)))
 
     # D2: dump fusion weights from val-selected checkpoint (for paper analysis)
     if (not use_clip) and params.get('fusion_mode', 'static') != 'static':
@@ -533,7 +554,7 @@ def train(params,logger):
         logger.info('Saved fusion weight dump: {}'.format(dump_path))
 
     if params['save_feature'] and not use_clip:
-        model.load_state_dict(best_model)
+        model.load_state_dict(select_model)
         model.eval()
         model_output_features_train = {}
         image_list_feature_train    = {}
@@ -645,6 +666,14 @@ if __name__ == "__main__":
         '--subjects', type=str, default='1-10',
         help='Subjects to train, e.g. 1 or 1-10 or 1,2,3',
     )
+    parser.add_argument(
+        '--contrastive_temp', type=float, default=0.07,
+        help='CLIP-style temperature tau; logit_scale=1/tau (applied to both clip and multifreq)',
+    )
+    parser.add_argument(
+        '--normalize_embeds', type=int, default=1, choices=[0, 1],
+        help='1=L2-normalize EEG and image embeds in train (match eval cosine). Default on.',
+    )
     
     args = parser.parse_args()
     use_clip = args.image_supervise == 'clip'
@@ -700,11 +729,15 @@ if __name__ == "__main__":
 
     subjects = _parse_subjects(args.subjects)
 
+    # Loss tag: distinguish L2+temperature runs from legacy unnormalized EEG
+    t_tag = str(args.contrastive_temp).replace('.', 'p')
+    loss_tag = 'nL2_t{}'.format(t_tag) if args.normalize_embeds else 'unnorm_t{}'.format(t_tag)
+
     # log folder: include fusion / lambda / layer_fuse / eeg_temporal / seed
     if args.net_name != 'Brain_Visual_Encoder_EEG':
         net_name = args.net_name
     elif use_clip:
-        parts = ['r13_clip']
+        parts = ['r13_clip', loss_tag]
         if args.eeg_temporal != 'global_mlp':
             parts.append('eeg_{}'.format(args.eeg_temporal))
             if args.eeg_temporal not in ('pool50', 'mlp_to50'):
@@ -722,6 +755,7 @@ if __name__ == "__main__":
             parts.append('eeg_{}'.format(args.eeg_temporal))
             if args.eeg_temporal not in ('pool50', 'mlp_to50'):
                 parts.append('k{}'.format(args.eeg_pool_len))
+        parts.append(loss_tag)
         parts.append(seed_tag)
         net_name = '_'.join(parts)
 
@@ -738,6 +772,8 @@ if __name__ == "__main__":
         'feature_tag': feature_tag if not use_clip else 'OpenCLIP_ViT-H-14',
         'image_supervise': args.image_supervise,
         'clip_feature_pt': clip_feature_pt,
+        'contrastive_temp': args.contrastive_temp,
+        'normalize_embeds': bool(args.normalize_embeds),
         'epoch': args.epoch,
         'train_batch_size': args.train_batch_size,
         'test_batch_size':  args.test_batch_size,
@@ -773,10 +809,14 @@ if __name__ == "__main__":
     logger = create_logger(params['save_path'])
     logger.info(
         'image_supervise={} freq_config={} fusion_mode={} lambda_dyn={} layer_fuse={} '
-        'eeg_temporal={} eeg_pool_len={} feature_tag={} clip_pt={} seeds={} subjects={} views={}'.format(
+        'eeg_temporal={} eeg_pool_len={} feature_tag={} clip_pt={} '
+        'normalize_embeds={} contrastive_temp={} logit_scale={:.4f} '
+        'seeds={} subjects={} views={}'.format(
             params['image_supervise'], params['freq_config'], params['fusion_mode'],
             params['lambda_dyn'], params['layer_fuse'], params['eeg_temporal'],
             params['eeg_pool_len'], params['feature_tag'], params.get('clip_feature_pt'),
+            params['normalize_embeds'], params['contrastive_temp'],
+            1.0 / max(params['contrastive_temp'], 1e-8),
             seeds, subjects, params['blur_level']))
     all_metrics = []
 
@@ -788,35 +828,22 @@ if __name__ == "__main__":
             all_metrics.append(train(params, logger))
 
     logger.info('===============================================================')
-    logger.info('All metrics (selected by validation set)')
+    logger.info('Test metrics (select.pth by Val Top-1; Test evaluated once)')
     top_1_accs = [m['test_top1_acc'] for m in all_metrics]
     top_3_accs = [m['test_top3_acc'] for m in all_metrics]
     top_5_accs = [m['test_top5_acc'] for m in all_metrics]
     two_ways = [m.get('test_2way_acc', float('nan')) for m in all_metrics]
+    val_tops = [m.get('best_val_top1_acc', float('nan')) for m in all_metrics]
+    logger.info('val_top1_accs: {}'.format(val_tops))
     logger.info('top_1_accs: {}'.format(top_1_accs))
     logger.info('top_3_accs: {}'.format(top_3_accs))
     logger.info('top_5_accs: {}'.format(top_5_accs))
     logger.info('two_way_accs: {}'.format(two_ways))
+    logger.info('AVG val_top1: {:.3f}'.format(np.nanmean(val_tops)))
     logger.info('AVG top_1_acc: {:.3f}'.format(np.mean(top_1_accs)))
     logger.info('AVG top_3_acc: {:.3f}'.format(np.mean(top_3_accs)))
     logger.info('AVG top_5_acc: {:.3f}'.format(np.mean(top_5_accs)))
     logger.info('AVG two_way: {:.3f}'.format(np.nanmean(two_ways)))
-
-    logger.info('===============================================================')
-    logger.info('Best metrics')
-    top_1_accs = [m['best_test_top1_acc'] for m in all_metrics]
-    top_3_accs = [m['best_test_top3_acc'] for m in all_metrics]
-    top_5_accs = [m['best_test_top5_acc'] for m in all_metrics]
-    two_ways = [m.get('best_test_2way_acc', float('nan')) for m in all_metrics]
-    logger.info('top_1_accs: {}'.format(top_1_accs))
-    logger.info('top_3_accs: {}'.format(top_3_accs))
-    logger.info('top_5_accs: {}'.format(top_5_accs))
-    logger.info('two_way_accs: {}'.format(two_ways))
-    logger.info('AVG top_1_acc: {:.3f}'.format(np.mean(top_1_accs)))
-    logger.info('AVG top_3_acc: {:.3f}'.format(np.mean(top_3_accs)))
-    logger.info('AVG top_5_acc: {:.3f}'.format(np.mean(top_5_accs)))
-    logger.info('AVG two_way: {:.3f}'.format(np.nanmean(two_ways)))
-
 
     all_metrics = pd.DataFrame(all_metrics)
     all_metrics.to_csv(os.path.join(params['save_path'],"all_metrics.csv"),index=False)

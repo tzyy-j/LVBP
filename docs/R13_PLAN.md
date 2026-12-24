@@ -36,30 +36,53 @@ head** to `(B,1,1024)` — do not assume they are identical.
 | `scripts/r13_export_eeg_features.py` | After R13.1: dump `Z_E` + `F_E` for R13.2+ |
 | R12 / SDXL scripts | **untouched** |
 
+## Loss / eval protocol (fixed before full run)
+
+| Item | Setting |
+|------|---------|
+| Train embeds | L2-normalize **both** EEG and image |
+| Temperature | `tau=0.07`, `logit_scale=1/tau` (CLI `--contrastive_temp`) |
+| Model select | **Val Top-1 only** → `*_select.pth` |
+| Test | evaluated **once** after training on `select.pth` |
+| `best.pth` by Test | **removed** |
+| 2-way | deterministic: neg = `(i+1) % B` |
+
+Applies to **both** `--image_supervise clip` and `multifreq` so fair control
+retrain uses the same loss (`scripts/run_r13_control_multifreq.sh`).
+
+Log folder tag includes `nL2_t0p07` so these runs do not overwrite legacy unnormalized ckpts.
+
 ## Run order
 
 ```bash
-# 1) R13.1 only (do not jump to SDXL)
-bash scripts/run_r13_1_retrieval.sh
-# smoke: SUBJECTS=1 EPOCH=5 bash scripts/run_r13_1_retrieval.sh
-
+# 0) Smoke (Subject 1, 5 epochs) — do this before 10-subj full run
+SUBJECTS=1 EPOCH=5 bash scripts/run_r13_1_retrieval.sh
 bash scripts/show_r13_1.sh
 
-# 2) If Top-1 is competitive (~control ~80%), export features
+# 1) Full R13.1 (do not jump to SDXL)
+bash scripts/run_r13_1_retrieval.sh
+
+# Fair MultiFreq control (same L2+temp; optional but needed for attribution)
+# SUBJECTS=1 EPOCH=5 bash scripts/run_r13_control_multifreq.sh
+# bash scripts/run_r13_control_multifreq.sh
+
+# 2) If Top-1 is competitive with fair control, export features
 python scripts/r13_export_eeg_features.py \
   --ckpt_root "$(cat logs/r13_1/ckpt_root.txt)"
 
 # 3) Later: R13.2–R13.5 (not implemented until R13.1 clears)
+# Before R13.2: verify OpenCLIP ViT-H weight SHA vs IP-Adapter image encoder
 ```
 
 ## Success criteria for R13.1
 
-- Val-selected mean **Top-1** competitive with MultiFreq control (~0.80).
-- **Top-5** / **2-way** logged.
-- Checkpoints under `logs/main_eeg.py/r13_clip_eeg_win6_uneq_conv_k10_s21/<ts>/`.
-- Old control ckpts under `logs/main_eeg.py/rgb_disk_lf10_hf6_...` unchanged.
+- Val-selected mean **Top-1** competitive with **fair** MultiFreq control (same L2+temp).
+- **Top-5** / deterministic **2-way** logged; Test only once on `select.pth`.
+- Checkpoints under `logs/main_eeg.py/r13_clip_nL2_t0p07_eeg_win6_uneq_conv_k10_s21/<ts>/`.
+- Historical MultiFreq ckpts under `logs/main_eeg.py/rgb_disk_lf10_hf6_...` unchanged.
 
 ## Caveat
 
 CLIP is semantic-heavy; PixCorr / SSIM may not rise even if CLIP alignment improves.
 R13 tests whether removing RN50→CLIP conversion helps **semantic** consistency first.
+ViT-H **weight identity** with IP-Adapter must be verified before claiming R13.2 unified space.

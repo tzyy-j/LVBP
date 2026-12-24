@@ -18,7 +18,7 @@ echo "----- train logs (tail metrics) -----"
 shopt -s nullglob
 for f in "$LOGDIR"/train_r13_clip_*.log; do
   echo "### $(basename "$f") ###"
-  grep -E "AVG top_1|AVG top_5|AVG two_way|top_1_accs|two_way_accs|All metrics|Best metrics" "$f" | tail -n 40 || true
+  grep -E "AVG top_1|AVG top_5|AVG two_way|AVG val|top_1_accs|two_way_accs|Test metrics|normalize_embeds|contrastive_temp|TEST \(select" "$f" | tail -n 50 || true
   echo ""
 done
 shopt -u nullglob
