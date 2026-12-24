@@ -81,11 +81,13 @@ h_g = global_head(Z_E)          # once
 for i, t in enumerate(scheduler_timesteps):  # real Turbo t
     h_L,t, γ_t, attn = DynamicCond(F'_E, t)
     h_t = h_g + γ_t * h_L,t
-    added_cond_kwargs["image_embeds"] = [pack(h_t)]  # (B,1024) list
+    added_cond_kwargs["image_embeds"] = [pack(h_t)]  # list of (B,1,1024); never bare (1024,)
     unet(...)
 ```
 
 Turbo: `guidance_scale=0.0`, empty text, same `sdxl_seed` protocol as R4.5/R10-D.
+
+**Shape rule:** IP embeds must be `(B,1,1024)` end-to-end (`generate_dynamic` / pipeline). Squeezing to `(1024,)` causes ImageProjection `LayerNorm` crash `[1024,4,2]`.
 
 ---
 

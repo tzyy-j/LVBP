@@ -216,7 +216,8 @@ def main():
                     if aux.get("attn") is not None:
                         row["attn"] = aux["attn"].float().mean(0).cpu().tolist()
                     step_diag.append(row)
-                return pack_ip_adapter_embeds(h_t, device=device, dtype=gen.dtype).squeeze(1)
+                # Keep (B,1,1024) — never squeeze to (1024,) (IP-Adapter crash)
+                return pack_ip_adapter_embeds(h_t, device=device, dtype=gen.dtype)
 
             pil = gen.generate_dynamic(
                 cond_fn, text_prompt="", generator=g, step_diagnostics=[]

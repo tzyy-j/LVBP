@@ -111,7 +111,55 @@ class Pair_dataset(Dataset):
             return sample
 
 
-def get_dataset(base_path,sub,cross_sub,select_channels = ['P7', 'P5', 'P3', 'P1','Pz', 'P2', 'P4', 'P6', 'P8', 'PO7', 'PO3', 'POz', 'PO4', 'PO8','O1', 'Oz', 'O2'],use_filter = False,low_freq = 0.1, high_freq = 50.0,select_period = [0,250],view_levels=None,feature_tag='MultiFreq_lf6_hf6_orig_RN50'):
+class ClipPair_dataset(Dataset):
+    """R13.1: EEG paired with frozen raw-image CLIP ViT-H features (no MultiFreq/D2/RN50)."""
+
+    def __init__(self, eeg_data, clip_features, index_dict,
+                 use_filter=False, low_freq=0.1, high_freq=50.0, select_period=None):
+        super().__init__()
+        if select_period is None:
+            select_period = [0, 250]
+        self.eeg_data = eeg_data
+        self.clip_features = clip_features
+        self.index_dict = index_dict
+        self.selected_period = select_period
+        if use_filter:
+            self.eeg_data = butter_bandpass_filter(self.eeg_data, low_freq, high_freq, fs=250, order=4)
+            self.eeg_data = torch.from_numpy(self.eeg_data).float()
+
+    def __len__(self):
+        return len(self.eeg_data)
+
+    def __getitem__(self, index):
+        x = self.eeg_data[index][:, self.selected_period[0]:self.selected_period[1]].float()
+        x_key = str(self.index_dict[index]).replace('\\', '/')
+        if x_key not in self.clip_features:
+            raise KeyError('CLIP feature missing for image key: {}'.format(x_key))
+        clip = self.clip_features[x_key]
+        if not torch.is_tensor(clip):
+            clip = torch.as_tensor(clip)
+        return {
+            'eeg': x,
+            'x_key': x_key,
+            'clip': clip.float(),
+        }
+
+
+def _load_clip_feature_dict(clip_feature_pt):
+    blob = torch.load(clip_feature_pt, weights_only=False, map_location='cpu')
+    # normalize keys; drop sidecar raw-norm entries if present
+    out = {}
+    for k, v in blob.items():
+        ks = str(k).replace('\\', '/')
+        if ks.endswith('::__raw_norm__'):
+            continue
+        if not torch.is_tensor(v):
+            continue
+        out[ks] = v.float()
+    return out
+
+
+def get_dataset(base_path,sub,cross_sub,select_channels = ['P7', 'P5', 'P3', 'P1','Pz', 'P2', 'P4', 'P6', 'P8', 'PO7', 'PO3', 'POz', 'PO4', 'PO8','O1', 'Oz', 'O2'],use_filter = False,low_freq = 0.1, high_freq = 50.0,select_period = [0,250],view_levels=None,feature_tag='MultiFreq_lf6_hf6_orig_RN50',image_supervise='multifreq',clip_feature_pt=None):
     channels = ['Fp1', 'Fp2', 'AF7', 'AF3', 'AFz', 'AF4', 'AF8', 'F7', 'F5', 'F3',
                         'F1', 'F2', 'F4', 'F6', 'F8', 'FT9', 'FT7', 'FC5', 'FC3', 'FC1', 
                         'FCz', 'FC2', 'FC4', 'FC6', 'FT8', 'FT10', 'T7', 'C5', 'C3', 'C1',
@@ -121,11 +169,30 @@ def get_dataset(base_path,sub,cross_sub,select_channels = ['P7', 'P5', 'P3', 'P1
                         'O1', 'Oz', 'O2']
     selected_idx = [channels.index(ch) for ch in select_channels]
 
-    train_blur_feature_path = os.path.join(base_path,'Image_feature',"{}_train.pt".format(feature_tag))
-    train_blur_feature = torch.load(train_blur_feature_path,weights_only=False)
+    use_clip = (image_supervise == 'clip')
+    if use_clip:
+        if not clip_feature_pt or not os.path.isfile(clip_feature_pt):
+            raise FileNotFoundError(
+                'image_supervise=clip requires --clip_feature_pt (got {!r})'.format(clip_feature_pt)
+            )
+        clip_features = _load_clip_feature_dict(clip_feature_pt)
+        train_blur_feature = test_blur_feature = None
+    else:
+        train_blur_feature_path = os.path.join(base_path,'Image_feature',"{}_train.pt".format(feature_tag))
+        train_blur_feature = torch.load(train_blur_feature_path,weights_only=False)
+        test_blur_feature_path = os.path.join(base_path,'Image_feature',"{}_test.pt".format(feature_tag))
+        test_blur_feature = torch.load(test_blur_feature_path,weights_only=False)
+        clip_features = None
 
-    test_blur_feature_path = os.path.join(base_path,'Image_feature',"{}_test.pt".format(feature_tag))
-    test_blur_feature = torch.load(test_blur_feature_path,weights_only=False)
+    def _make_pair(eeg, feats_or_clip, index_dict, is_test=False):
+        if use_clip:
+            return ClipPair_dataset(
+                eeg, clip_features, index_dict, use_filter, low_freq, high_freq, select_period
+            )
+        blur = test_blur_feature if is_test else train_blur_feature
+        return Pair_dataset(
+            eeg, blur, index_dict, view_levels, use_filter, low_freq, high_freq, select_period
+        )
 
     eeg_data = []
 
@@ -147,8 +214,8 @@ def get_dataset(base_path,sub,cross_sub,select_channels = ['P7', 'P5', 'P3', 'P1
         val_eeg_data   = eeg_data[random_index[int(eeg_data.shape[0]*0.95):]]
         val_index_dict = index_dict[random_index[int(eeg_data.shape[0]*0.95):]]
 
-        train_dataset  =  Pair_dataset(train_eeg_data,train_blur_feature,train_index_dict,view_levels,use_filter,low_freq,high_freq,select_period)
-        val_dataset    =  Pair_dataset(val_eeg_data,train_blur_feature,val_index_dict,view_levels,use_filter,low_freq,high_freq,select_period)
+        train_dataset  =  _make_pair(train_eeg_data, None, train_index_dict, is_test=False)
+        val_dataset    =  _make_pair(val_eeg_data, None, val_index_dict, is_test=False)
 
         test_data_path = os.path.join(base_path,'preprocess_data','sub-{:02}'.format(sub),'test.pt')   
         loaded_data = torch.load(test_data_path,weights_only=False)
@@ -156,7 +223,7 @@ def get_dataset(base_path,sub,cross_sub,select_channels = ['P7', 'P5', 'P3', 'P1
         test_eeg_data    = loaded_data['eeg'][:,:,selected_idx].mean(axis=1)
         test_index_dict  = loaded_data['img'][:,0]
 
-        test_dataset = Pair_dataset(test_eeg_data,test_blur_feature,test_index_dict,view_levels,use_filter,low_freq,high_freq,select_period)
+        test_dataset = _make_pair(test_eeg_data, None, test_index_dict, is_test=True)
 
     else:
 
@@ -193,9 +260,9 @@ def get_dataset(base_path,sub,cross_sub,select_channels = ['P7', 'P5', 'P3', 'P1
         train_eeg_data = torch.cat(train_eeg_data,dim=0)
         val_eeg_data   = torch.cat(val_eeg_data,dim=0)
 
-        train_dataset = Pair_dataset(train_eeg_data,train_blur_feature,train_index_dict,view_levels,use_filter,low_freq,high_freq,select_period)
-        val_dataset   = Pair_dataset(val_eeg_data,train_blur_feature,val_index_dict,view_levels,use_filter,low_freq,high_freq,select_period)
-        test_dataset  = Pair_dataset(test_eeg_data,test_blur_feature,test_index_dict,view_levels,use_filter,low_freq,high_freq,select_period)
+        train_dataset = _make_pair(train_eeg_data, None, train_index_dict, is_test=False)
+        val_dataset   = _make_pair(val_eeg_data, None, val_index_dict, is_test=False)
+        test_dataset  = _make_pair(test_eeg_data, None, test_index_dict, is_test=True)
 
     return  train_dataset,val_dataset,test_dataset
 
@@ -227,35 +294,49 @@ class ClipLoss(nn.Module):
         return eeg_loss,image_loss
 
 
-def get_test_accu(model,prarams,test_dataloader,device):
+def get_test_accu(model, params, test_dataloader, device):
 
     total = 0
     top1 = 0
     top3 = 0
     top5 = 0
+    two_way = 0
     model.eval()
+    use_clip = params.get('image_supervise', 'multifreq') == 'clip'
 
     with torch.no_grad():
         for i, data in enumerate(test_dataloader):
             teeg = data['eeg'].to(device)
-            img_list = torch.cat([data[k][:,None].to(device) for k in params['blur_level']],1)
-            tfea= model(teeg)
-            tfea  = tfea/tfea.norm(dim=-1, keepdim=True)
-            embed = model.get_image_feature(img_list)
-            embed  = embed    / embed.norm(dim=-1, keepdim=True)
-            similarity = tfea @ embed.transpose(-1,-2)
+            tfea = model(teeg)
+            tfea = tfea / tfea.norm(dim=-1, keepdim=True)
+            if use_clip:
+                embed = data['clip'].to(device)
+            else:
+                img_list = torch.cat([data[k][:, None].to(device) for k in params['blur_level']], 1)
+                embed = model.get_image_feature(img_list)
+            embed = embed / embed.norm(dim=-1, keepdim=True)
+            similarity = tfea @ embed.transpose(-1, -2)
             _, indices = similarity.topk(5)
             indices = indices.cpu().detach()
-            label = torch.arange(0,teeg.shape[0])
+            label = torch.arange(0, teeg.shape[0])
 
-            top1 += (label[:,None] == indices[:, :1]).sum()
-            top3 += (label[:,None].expand(-1,3) == indices[:, :3]).any(1).sum()
-            top5 += (label[:,None].expand(-1,5) == indices).any(1).sum()
+            top1 += (label[:, None] == indices[:, :1]).sum()
+            top3 += (label[:, None].expand(-1, 3) == indices[:, :3]).any(1).sum()
+            top5 += (label[:, None].expand(-1, 5) == indices).any(1).sum()
+            # 2-way: correct vs one random incorrect gallery item
+            B = teeg.shape[0]
+            if B >= 2:
+                neg = (torch.arange(B) + torch.randint(1, B, (B,))) % B
+                diag = similarity.diag().cpu()
+                two_way += (diag > similarity[torch.arange(B), neg].cpu()).sum()
+            else:
+                two_way += B
             total += teeg.shape[0]
         top1_acc = float(top1) / float(total)
         top3_acc = float(top3) / float(total)
         top5_acc = float(top5) / float(total)
-    return top1_acc, top3_acc, top5_acc
+        two_way_acc = float(two_way) / float(total)
+    return top1_acc, top3_acc, top5_acc, two_way_acc
 
 
 def train(params,logger): 
@@ -263,8 +344,15 @@ def train(params,logger):
     set_seed(params['seed'])
     base_path = params['data_path']
     print(base_path)
+    use_clip = params.get('image_supervise', 'multifreq') == 'clip'
 
-    train_dataset,val_dataset,test_dataset = get_dataset(base_path,params['sub'],params['cross_subject'],params['select_chs'],params['use_filter'],params['low_freq'], params['high_freq'],params['select_period'],params['blur_level'],params['feature_tag'])
+    train_dataset,val_dataset,test_dataset = get_dataset(
+        base_path, params['sub'], params['cross_subject'], params['select_chs'],
+        params['use_filter'], params['low_freq'], params['high_freq'], params['select_period'],
+        params['blur_level'], params['feature_tag'],
+        image_supervise=params.get('image_supervise', 'multifreq'),
+        clip_feature_pt=params.get('clip_feature_pt'),
+    )
 
     print('Dataset size',len(train_dataset),len(val_dataset),len(test_dataset))
 
@@ -272,6 +360,7 @@ def train(params,logger):
     val_loader   = torch.utils.data.DataLoader(dataset=val_dataset, batch_size = len(val_dataset), shuffle=False)
     test_loader  = torch.utils.data.DataLoader(dataset=test_dataset, batch_size = len(test_dataset), shuffle=False)
 
+    n_views = len(params['blur_level']) if params.get('blur_level') else 0
     model = models.__dict__[str(params['net_name'])](
         len(params['select_chs']),
         1024,
@@ -279,13 +368,24 @@ def train(params,logger):
         fusion_mode=params.get('fusion_mode', 'static'),
         lambda_dyn=params.get('lambda_dyn', 1.0),
         layer_fuse=params.get('layer_fuse', 'none'),
-        max_freq_views=max(50, len(params['blur_level']) + 8),
+        max_freq_views=max(50, n_views + 8),
         eeg_temporal=params.get('eeg_temporal', 'global_mlp'),
         eeg_pool_len=params.get('eeg_pool_len', 10),
     ).to(device)
-    if hasattr(model, 'set_view_kinds'):
+    if (not use_clip) and hasattr(model, 'set_view_kinds') and params.get('blur_level'):
         model.set_view_kinds(params['blur_level'])
-    optimizier   = torch.optim.AdamW(model.parameters(),lr = args.lr) 
+    # R13.1 CLIP mode: freeze unused image-fusion params (EEG path only)
+    if use_clip:
+        for name, p in model.named_parameters():
+            if name.startswith(('learned_scale', 'default_feature', 'img_adapter',
+                                'freq_proj', 'freq_embed', 'freq_gate', 'layer_proj',
+                                'layer_proj_l3', 'layer_proj_l4', 'layer_alpha',
+                                'lf_dim_scale', 'hf_layer_proj')):
+                p.requires_grad = False
+    optimizier   = torch.optim.AdamW(
+        [p for p in model.parameters() if p.requires_grad],
+        lr=params['lr'],
+    )
 
     criterion = ClipLoss()
 
@@ -297,6 +397,7 @@ def train(params,logger):
     accu_points_top1 = []
     accu_points_top3 = []
     accu_points_top5 = []
+    accu_points_2way = []
 
     for e in range(params['epoch']):
         model.train()
@@ -306,17 +407,26 @@ def train(params,logger):
             optimizier.zero_grad()
 
             x = data['eeg'].to(device)
-            img_list = torch.cat([data[k][:,None].to(device) for k in params['blur_level']],1)
-    
-            if params['mixup'] == True:
-                rand_index = np.random.permutation(x.shape[0])
-                lam   = np.random.beta(0.2, 0.2)
-                x   = lam * x + (1 - lam) * x[rand_index]
-                img_list = lam * img_list + (1 - lam)*img_list[rand_index]
 
-            eeg_f  = model(x)
-            img_f  = model.get_image_feature(img_list)
-            img_f  = img_f    / img_f.norm(dim=-1, keepdim=True)
+            if use_clip:
+                img_f = data['clip'].to(device)
+                if params['mixup'] == True:
+                    rand_index = np.random.permutation(x.shape[0])
+                    lam = np.random.beta(0.2, 0.2)
+                    x = lam * x + (1 - lam) * x[rand_index]
+                    img_f = lam * img_f + (1 - lam) * img_f[rand_index]
+                eeg_f = model(x)
+                img_f = img_f / img_f.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+            else:
+                img_list = torch.cat([data[k][:,None].to(device) for k in params['blur_level']],1)
+                if params['mixup'] == True:
+                    rand_index = np.random.permutation(x.shape[0])
+                    lam   = np.random.beta(0.2, 0.2)
+                    x   = lam * x + (1 - lam) * x[rand_index]
+                    img_list = lam * img_list + (1 - lam)*img_list[rand_index]
+                eeg_f  = model(x)
+                img_f  = model.get_image_feature(img_list)
+                img_f  = img_f    / img_f.norm(dim=-1, keepdim=True)
 
             eeg_loss, img_loss = criterion(eeg_f, img_f,1)
             loss = (eeg_loss.mean() + img_loss.mean() ) / 2
@@ -331,11 +441,12 @@ def train(params,logger):
         loss_points.append(train_loss.detach().cpu().numpy())
 
         model.eval()
-        val_top1_acc, val_top3_acc, val_top5_acc = get_test_accu(model,params,val_loader,device)
-        test_top1_acc, test_top3_acc, test_top5_acc = get_test_accu(model,params,test_loader,device)
+        val_top1_acc, val_top3_acc, val_top5_acc, val_2way = get_test_accu(model,params,val_loader,device)
+        test_top1_acc, test_top3_acc, test_top5_acc, test_2way = get_test_accu(model,params,test_loader,device)
         accu_points_top1.append(test_top1_acc)
         accu_points_top3.append(test_top3_acc)
         accu_points_top5.append(test_top5_acc)
+        accu_points_2way.append(test_2way)
 
         # model selsect by validation set
         if best_val_accu < val_top1_acc:
@@ -344,6 +455,7 @@ def train(params,logger):
             saved_metirc['test_top1_acc'] = test_top1_acc
             saved_metirc['test_top3_acc'] = test_top3_acc
             saved_metirc['test_top5_acc'] = test_top5_acc
+            saved_metirc['test_2way_acc'] = test_2way
 
         # model with best test accuracy
         if best_test_accu < test_top1_acc:
@@ -352,22 +464,30 @@ def train(params,logger):
             saved_metirc['best_test_top1_acc'] = test_top1_acc
             saved_metirc['best_test_top3_acc'] = test_top3_acc
             saved_metirc['best_test_top5_acc'] = test_top5_acc
+            saved_metirc['best_test_2way_acc'] = test_2way
 
 
-        logger.info('VAL  EMBED:  epoch:{},train_loss:{:.3},top_1_acc:{:.3},top_3_acc:{:.3},top_5_acc:{:.3}'.format(e,train_loss,val_top1_acc,  val_top3_acc, val_top5_acc))  
-        logger.info('TEST EMBED:  epoch:{},train_loss:{:.3},top_1_acc:{:.3},top_3_acc:{:.3},top_5_acc:{:.3}'.format(e,train_loss,test_top1_acc, test_top3_acc, test_top5_acc))  
+        logger.info(
+            'VAL  EMBED:  epoch:{},train_loss:{:.3},top_1_acc:{:.3},top_3_acc:{:.3},'
+            'top_5_acc:{:.3},two_way:{:.3}'.format(
+                e, train_loss, val_top1_acc, val_top3_acc, val_top5_acc, val_2way))
+        logger.info(
+            'TEST EMBED:  epoch:{},train_loss:{:.3},top_1_acc:{:.3},top_3_acc:{:.3},'
+            'top_5_acc:{:.3},two_way:{:.3}'.format(
+                e, train_loss, test_top1_acc, test_top3_acc, test_top5_acc, test_2way))
 
     saved_metirc['train_loss_points'] = loss_points
     saved_metirc['test_top1_acc_points'] = accu_points_top1
     saved_metirc['test_top3_acc_points'] = accu_points_top3
     saved_metirc['test_top5_acc_points'] = accu_points_top5
+    saved_metirc['test_2way_acc_points'] = accu_points_2way
 
     # save model
     torch.save(select_model, os.path.join(params['save_path'], '{}_subject{}_select.pth'.format(params["net_name"],params['sub'])))
     torch.save(best_model, os.path.join(params['save_path'], '{}_subject{}_best.pth'.format(params["net_name"],params['sub'])))
 
     # D2: dump fusion weights from val-selected checkpoint (for paper analysis)
-    if params.get('fusion_mode', 'static') != 'static':
+    if (not use_clip) and params.get('fusion_mode', 'static') != 'static':
         model.load_state_dict(select_model)
         model.eval()
         dump_path = os.path.join(params['save_path'],
@@ -412,7 +532,7 @@ def train(params,logger):
         torch.save(payload, dump_path)
         logger.info('Saved fusion weight dump: {}'.format(dump_path))
 
-    if params['save_feature']:
+    if params['save_feature'] and not use_clip:
         model.load_state_dict(best_model)
         model.eval()
         model_output_features_train = {}
@@ -511,39 +631,93 @@ if __name__ == "__main__":
     parser.add_argument('--high_freq',  type=float, default=50.0)
     parser.add_argument('--save_feature',  type=bool, default=False)
     parser.add_argument('--cross_subject', type=bool, default=False)
+    parser.add_argument(
+        '--image_supervise', type=str, default='multifreq',
+        choices=['multifreq', 'clip'],
+        help='Image side for contrastive training: multifreq=MultiFreq+D2+RN50 (control); '
+             'clip=R13.1 frozen OpenCLIP ViT-H of raw RGB (unified recon space)',
+    )
+    parser.add_argument(
+        '--clip_feature_pt', type=str, default=None,
+        help='Path to image_clip_vit_h.pt (required when --image_supervise clip)',
+    )
+    parser.add_argument(
+        '--subjects', type=str, default='1-10',
+        help='Subjects to train, e.g. 1 or 1-10 or 1,2,3',
+    )
     
     args = parser.parse_args()
+    use_clip = args.image_supervise == 'clip'
     freq_cfg = get_experiment_config(args.freq_config)
     data_path = os.path.join(os.path.dirname(root_dir), 'data', 'things-eeg')
 
+    default_clip_pt = os.path.join(root_dir, 'logs', 'recon_cache', 'features', 'image_clip_vit_h.pt')
+    clip_feature_pt = args.clip_feature_pt or (default_clip_pt if use_clip else None)
+    if use_clip and (not clip_feature_pt or not os.path.isfile(clip_feature_pt)):
+        raise FileNotFoundError(
+            'R13.1 needs CLIP cache at {}. Run: bash scripts/run_r13_1_retrieval.sh '
+            '(or python scripts/r13_ensure_clip_cache.py)'.format(clip_feature_pt)
+        )
+
     feature_tag = args.feature_tag if args.feature_tag else freq_cfg['feature_tag']
-    if args.layer_fuse != 'none' and args.feature_tag is None:
+    if (not use_clip) and args.layer_fuse != 'none' and args.feature_tag is None:
         # auto switch to L3L4 feature tag unless user overrides
         if feature_tag.endswith('_RN50'):
             feature_tag = feature_tag[:-5] + '_L3L4_RN50'
         else:
             feature_tag = feature_tag + '_L3L4'
 
-    if args.blur_level is not None:
-        blur_level = args.blur_level
-    elif freq_cfg.get('is_multiblur'):
-        blur_level = _resolve_multiblur_keys(data_path, feature_tag)
+    if use_clip:
+        blur_level = []  # unused; image side = CLIP dict
+        # R13: no MultiFreq fusion; keep fusion_mode=static so image branch stays inert
+        fusion_mode = 'static'
+        layer_fuse = 'none'
     else:
-        blur_level = freq_view_keys(args.freq_config)
+        if args.blur_level is not None:
+            blur_level = args.blur_level
+        elif freq_cfg.get('is_multiblur'):
+            blur_level = _resolve_multiblur_keys(data_path, feature_tag)
+        else:
+            blur_level = freq_view_keys(args.freq_config)
+        fusion_mode = args.fusion_mode
+        layer_fuse = args.layer_fuse
 
     seeds = _parse_seeds(args.seeds)
     seed_tag = 's' + '-'.join(str(s) for s in seeds)
 
+    def _parse_subjects(s):
+        out = []
+        for part in str(s).split(','):
+            part = part.strip()
+            if not part:
+                continue
+            if '-' in part:
+                a, b = part.split('-', 1)
+                out.extend(range(int(a), int(b) + 1))
+            else:
+                out.append(int(part))
+        return out
+
+    subjects = _parse_subjects(args.subjects)
+
     # log folder: include fusion / lambda / layer_fuse / eeg_temporal / seed
     if args.net_name != 'Brain_Visual_Encoder_EEG':
         net_name = args.net_name
+    elif use_clip:
+        parts = ['r13_clip']
+        if args.eeg_temporal != 'global_mlp':
+            parts.append('eeg_{}'.format(args.eeg_temporal))
+            if args.eeg_temporal not in ('pool50', 'mlp_to50'):
+                parts.append('k{}'.format(args.eeg_pool_len))
+        parts.append(seed_tag)
+        net_name = '_'.join(parts)
     else:
         parts = [args.freq_config]
-        if args.fusion_mode != 'static':
+        if fusion_mode != 'static':
             ld_tag = str(args.lambda_dyn).replace('.', 'p')
-            parts.append('{}_ld{}'.format(args.fusion_mode, ld_tag))
-        if args.layer_fuse != 'none':
-            parts.append('lfuse_{}'.format(args.layer_fuse))
+            parts.append('{}_ld{}'.format(fusion_mode, ld_tag))
+        if layer_fuse != 'none':
+            parts.append('lfuse_{}'.format(layer_fuse))
         if args.eeg_temporal != 'global_mlp':
             parts.append('eeg_{}'.format(args.eeg_temporal))
             if args.eeg_temporal not in ('pool50', 'mlp_to50'):
@@ -555,13 +729,15 @@ if __name__ == "__main__":
     params = {
         'net_name': model_cls,
         'log_name': net_name,
-        'freq_config': args.freq_config,
-        'fusion_mode': args.fusion_mode,
+        'freq_config': args.freq_config if not use_clip else 'clip_vit_h',
+        'fusion_mode': fusion_mode,
         'lambda_dyn': args.lambda_dyn,
-        'layer_fuse': args.layer_fuse,
+        'layer_fuse': layer_fuse,
         'eeg_temporal': args.eeg_temporal,
         'eeg_pool_len': args.eeg_pool_len,
-        'feature_tag': feature_tag,
+        'feature_tag': feature_tag if not use_clip else 'OpenCLIP_ViT-H-14',
+        'image_supervise': args.image_supervise,
+        'clip_feature_pt': clip_feature_pt,
         'epoch': args.epoch,
         'train_batch_size': args.train_batch_size,
         'test_batch_size':  args.test_batch_size,
@@ -585,6 +761,7 @@ if __name__ == "__main__":
         'data_path': data_path,
         'cross_subject':args.cross_subject,
         'seeds': seeds,
+        'subjects': subjects,
     }
     
     if not os.path.exists(params['save_path']):
@@ -595,15 +772,16 @@ if __name__ == "__main__":
 
     logger = create_logger(params['save_path'])
     logger.info(
-        'freq_config={} fusion_mode={} lambda_dyn={} layer_fuse={} eeg_temporal={} '
-        'eeg_pool_len={} feature_tag={} seeds={} views={}'.format(
-            params['freq_config'], params['fusion_mode'], params['lambda_dyn'],
-            params['layer_fuse'], params['eeg_temporal'], params['eeg_pool_len'],
-            params['feature_tag'], seeds, params['blur_level']))
+        'image_supervise={} freq_config={} fusion_mode={} lambda_dyn={} layer_fuse={} '
+        'eeg_temporal={} eeg_pool_len={} feature_tag={} clip_pt={} seeds={} subjects={} views={}'.format(
+            params['image_supervise'], params['freq_config'], params['fusion_mode'],
+            params['lambda_dyn'], params['layer_fuse'], params['eeg_temporal'],
+            params['eeg_pool_len'], params['feature_tag'], params.get('clip_feature_pt'),
+            seeds, subjects, params['blur_level']))
     all_metrics = []
 
     for seed in seeds:
-        for sub in range(1,11):
+        for sub in subjects:
             logger.info('Training subject {} with seed {}'.format(sub, seed))
             params['seed'] = seed
             params['sub'] = sub
@@ -614,24 +792,30 @@ if __name__ == "__main__":
     top_1_accs = [m['test_top1_acc'] for m in all_metrics]
     top_3_accs = [m['test_top3_acc'] for m in all_metrics]
     top_5_accs = [m['test_top5_acc'] for m in all_metrics]
+    two_ways = [m.get('test_2way_acc', float('nan')) for m in all_metrics]
     logger.info('top_1_accs: {}'.format(top_1_accs))
     logger.info('top_3_accs: {}'.format(top_3_accs))
     logger.info('top_5_accs: {}'.format(top_5_accs))
+    logger.info('two_way_accs: {}'.format(two_ways))
     logger.info('AVG top_1_acc: {:.3f}'.format(np.mean(top_1_accs)))
     logger.info('AVG top_3_acc: {:.3f}'.format(np.mean(top_3_accs)))
     logger.info('AVG top_5_acc: {:.3f}'.format(np.mean(top_5_accs)))
+    logger.info('AVG two_way: {:.3f}'.format(np.nanmean(two_ways)))
 
     logger.info('===============================================================')
     logger.info('Best metrics')
     top_1_accs = [m['best_test_top1_acc'] for m in all_metrics]
     top_3_accs = [m['best_test_top3_acc'] for m in all_metrics]
     top_5_accs = [m['best_test_top5_acc'] for m in all_metrics]
+    two_ways = [m.get('best_test_2way_acc', float('nan')) for m in all_metrics]
     logger.info('top_1_accs: {}'.format(top_1_accs))
     logger.info('top_3_accs: {}'.format(top_3_accs))
     logger.info('top_5_accs: {}'.format(top_5_accs))
+    logger.info('two_way_accs: {}'.format(two_ways))
     logger.info('AVG top_1_acc: {:.3f}'.format(np.mean(top_1_accs)))
     logger.info('AVG top_3_acc: {:.3f}'.format(np.mean(top_3_accs)))
     logger.info('AVG top_5_acc: {:.3f}'.format(np.mean(top_5_accs)))
+    logger.info('AVG two_way: {:.3f}'.format(np.nanmean(two_ways)))
 
 
     all_metrics = pd.DataFrame(all_metrics)

@@ -128,10 +128,16 @@ class _FakeUNet(nn.Module):
             emb0 = emb[0]
         else:
             emb0 = emb
+        # Production contract: (B, num_images=1, 1024) — never 1D (1024,)
+        if emb0 is not None:
+            assert emb0.ndim == 3 and emb0.shape[-1] == 1024, (
+                "UNet image_embeds must be (B,1,1024), got {}".format(tuple(emb0.shape))
+            )
         self.calls.append(
             {
                 "t": t_int,
                 "has_embeds": emb0 is not None,
+                "emb_shape": list(emb0.shape) if emb0 is not None else None,
                 "emb_mean": float(emb0.float().mean().cpu()) if emb0 is not None else None,
                 "emb_norm": float(emb0.float().reshape(-1).norm().cpu())
                 if emb0 is not None
@@ -240,8 +246,8 @@ def test_real_generate_ip_adapter_embeds_loop():
 
     def embeds_fn(i, t):
         t_int = int(t.reshape(-1)[0].item()) if torch.is_tensor(t) else int(t)
-        # encode step index into embed mean so we can prove UNet saw this step's tensor
-        emb = torch.full((1, 1024), float(i + 1) * 0.1)
+        # (B,1,1024) — same contract as production generate_dynamic
+        emb = torch.full((1, 1, 1024), float(i + 1) * 0.1)
         fn_calls.append({"step": int(i), "t": t_int, "tag": float(i + 1) * 0.1})
         return emb
 
@@ -314,7 +320,9 @@ def main():
         _hl, gamma, attn = cond(f_prime, t=torch.full((B,), 500))
     print(
         "OK gamma init: softplus(scale)={:.4f} mean_gamma≈{:.4f} static_gamma={:.4f}".format(
-            scale_sp, float(gamma.mean()), float(cond.static_gamma)
+            scale_sp,
+            float(gamma.detach().mean()),
+            float(cond.static_gamma.detach()),
         )
     )
     assert torch.allclose(attn.sum(-1), torch.ones(B), atol=1e-4)
@@ -373,13 +381,14 @@ def main():
     tags = []
 
     def embeds_fn(i, t):
-        emb = torch.full((1, 1024), float(i + 1))
+        emb = torch.full((1, 1, 1024), float(i + 1))
         tags.append(float(i + 1))
         return emb
 
     _mock_denoise_loop(embeds_fn, list(DEFAULT_TURBO_TIMESTEPS), unet_calls)
     assert len(unet_calls) == 4
-    print("OK standalone mock loop 4 steps")
+    assert all(c.get("emb_mean") is not None for c in unet_calls)
+    print("OK standalone mock loop 4 steps (B,1,1024)")
 
     # --- REAL generate_ip_adapter_embeds + FakeUNet (requires diffusers) ---
     try:

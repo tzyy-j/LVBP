@@ -145,14 +145,20 @@ class Generator4Embeds:
     ):
         """R12: cond_fn(step_i, t) -> (B,1024) or (B,1,1024); updates each denoise step.
 
-        Requires enable_custom_ip_loop() first (uses custom generate_ip_adapter_embeds).
+        Always feeds IP-Adapter as (B, 1, 1024). Do NOT squeeze to (1024,) —
+        that triggers ImageProjection LayerNorm crash [1024,4,2].
         """
         if not getattr(self, "_custom_ip_loop", False):
             self.enable_custom_ip_loop()
 
         def _fn(i, t):
             h = cond_fn(i, t)
-            return _as_ip_adapter_embeds(h, self.device, self.dtype).squeeze(1)
+            emb = _as_ip_adapter_embeds(h, self.device, self.dtype)  # (B,1,1024)
+            if emb.ndim != 3 or emb.shape[-1] != 1024:
+                raise ValueError(
+                    "IP embeds must be (B,1,1024), got {}".format(tuple(emb.shape))
+                )
+            return emb
 
         diag = step_diagnostics if step_diagnostics is not None else []
         out = self.pipe.generate_ip_adapter_embeds(

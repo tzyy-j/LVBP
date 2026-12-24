@@ -321,11 +321,15 @@ def generate_ip_adapter_embeds(
     
     if ip_adapter_embeds is not None:
         image_embeds = ip_adapter_embeds.to(device=device, dtype=prompt_embeds.dtype)
-        # ImageProjection needs (B, 1024). A bare (1024,) is treated as batch=1024 → crash.
+        # Keep (B, num_images, 1024). Bare (1024,) → batch=1024 → [1024,4,2] crash.
         if image_embeds.ndim == 1:
-            image_embeds = image_embeds.unsqueeze(0)
-        elif image_embeds.ndim == 3 and image_embeds.shape[1] == 1:
-            image_embeds = image_embeds.squeeze(1)
+            image_embeds = image_embeds.view(1, 1, -1)
+        elif image_embeds.ndim == 2:
+            image_embeds = image_embeds.unsqueeze(1)
+        elif image_embeds.ndim != 3:
+            raise ValueError(
+                "ip_adapter_embeds must be 1/2/3D, got {}".format(tuple(image_embeds.shape))
+            )
         if self.do_classifier_free_guidance:
             negative_image_embeds = torch.zeros_like(image_embeds)
             image_embeds = torch.cat([negative_image_embeds, image_embeds])
@@ -369,16 +373,31 @@ def generate_ip_adapter_embeds(
 
             # predict the noise residual
             added_cond_kwargs = {"text_embeds": add_text_embeds, "time_ids": add_time_ids}
-            # R12: recompute IP-Adapter embeds each step from real scheduler t
+            # R12: recompute IP-Adapter embeds each step from real scheduler t.
+            # Must stay (B, num_images=1, 1024). A bare (1024,) is treated as
+            # batch=1024 inside ImageProjection → LayerNorm size [1024,4,2] crash.
             if ip_adapter_embeds_fn is not None:
                 step_emb = ip_adapter_embeds_fn(i, t)
                 if not torch.is_tensor(step_emb):
                     raise TypeError("ip_adapter_embeds_fn must return a Tensor")
                 step_emb = step_emb.to(device=device, dtype=prompt_embeds.dtype)
                 if step_emb.ndim == 1:
-                    step_emb = step_emb.unsqueeze(0)
-                elif step_emb.ndim == 3 and step_emb.shape[1] == 1:
-                    step_emb = step_emb.squeeze(1)
+                    step_emb = step_emb.view(1, 1, -1)
+                elif step_emb.ndim == 2:
+                    if step_emb.shape[-1] != 1024:
+                        raise ValueError(
+                            "bad ip embeds shape {}".format(tuple(step_emb.shape))
+                        )
+                    step_emb = step_emb.unsqueeze(1)
+                elif step_emb.ndim == 3:
+                    if step_emb.shape[-1] != 1024:
+                        raise ValueError(
+                            "bad ip embeds shape {}".format(tuple(step_emb.shape))
+                        )
+                else:
+                    raise ValueError(
+                        "bad ip embeds ndim/shape {}".format(tuple(step_emb.shape))
+                    )
                 if self.do_classifier_free_guidance:
                     step_emb = torch.cat([torch.zeros_like(step_emb), step_emb], dim=0)
                 image_embeds = step_emb
@@ -387,6 +406,7 @@ def generate_ip_adapter_embeds(
                         {
                             "step": int(i),
                             "t": int(t.detach().item()) if torch.is_tensor(t) else int(t),
+                            "emb_shape": list(step_emb.shape),
                             "emb_norm": float(step_emb.float().norm(dim=-1).mean().cpu()),
                         }
                     )
