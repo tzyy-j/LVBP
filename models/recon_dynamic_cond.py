@@ -26,6 +26,12 @@ DEFAULT_TURBO_TIMESTEPS = (999, 749, 499, 249)
 R12_MODES = ("r12_1", "r12_2", "r12_3", "r12_4a", "r12_4b")
 
 
+def softplus_inv(y: float, eps: float = 1e-8) -> float:
+    """Inverse of softplus: softplus(x)=y ⇒ x = log(expm1(y))."""
+    y = max(float(y), eps)
+    return math.log(math.expm1(y))
+
+
 def normalize_r12_mode(mode: str) -> str:
     m = mode.lower().replace("-", "_").strip()
     aliases = {
@@ -112,8 +118,11 @@ class DynamicCond(nn.Module):
             nn.SiLU(),
             nn.Linear(dim // 2, 1),
         )
-        # global residual scale (small non-zero so local branch gets gradient)
-        self.gamma_scale = nn.Parameter(torch.tensor([float(gamma_init)]))
+        # softplus(gamma_scale) ≈ gamma_init (NOT raw gamma_init — softplus(0.01)≈0.70)
+        self.gamma_scale = nn.Parameter(
+            torch.tensor([softplus_inv(gamma_init)])
+        )
+        # static path uses γ directly (no softplus)
         self.static_gamma = nn.Parameter(torch.tensor([float(gamma_init)]))
 
     def _time_embed(self, t: torch.Tensor) -> torch.Tensor:
@@ -257,39 +266,34 @@ class R12Model(nn.Module):
         h_g, _ = self.global_head(z_e)
         return h_g
 
-    def forward(
+    def fuse_cached(
         self,
-        z_e: torch.Tensor,
-        f_e: Optional[torch.Tensor] = None,
+        h_g: torch.Tensor,
+        f_prime: Optional[torch.Tensor] = None,
         t: Optional[torch.Tensor] = None,
         return_aux: bool = True,
     ):
-        h_g = self.global_embed(z_e)
+        """Per-step fuse using cached h_g / F'_E (no re-run of R10 backbone)."""
         aux: Dict = {
             "h_g": h_g,
             "h_l": None,
             "gamma": None,
             "attn": None,
-            "f_prime": None,
+            "f_prime": f_prime,
             "mode": self.mode,
         }
         if self.mode == "r12_1" or self.cond is None:
-            h_t = h_g
             if return_aux:
-                return h_t, aux
-            return h_t
-
-        if f_e is None:
-            raise ValueError("{} requires f_e".format(self.mode))
-        f_prime = self.encode_local(f_e)
-        # R12.2 / 4b: t unused for attn; R12.3 needs t
+                return h_g, aux
+            return h_g
+        if f_prime is None:
+            raise ValueError("{} requires cached f_prime".format(self.mode))
         need_t = self.cond.attn_mode == "dynamic"
         if need_t and t is None:
             raise ValueError("R12.3/4a require scheduler timestep t")
         h_l, gamma, attn = self.cond(
             f_prime, t=t, force_gamma0=self.force_gamma0
         )
-        # broadcast gamma
         if gamma.ndim == 1:
             gamma = gamma.unsqueeze(-1)
         h_t = h_g + gamma * h_l
@@ -298,7 +302,6 @@ class R12Model(nn.Module):
                 "h_l": h_l,
                 "gamma": gamma,
                 "attn": attn,
-                "f_prime": f_prime,
                 "residual_norm": (gamma * h_l).norm(dim=-1),
                 "h_g_norm": h_g.norm(dim=-1),
             }
@@ -306,6 +309,21 @@ class R12Model(nn.Module):
         if return_aux:
             return h_t, aux
         return h_t
+
+    def forward(
+        self,
+        z_e: torch.Tensor,
+        f_e: Optional[torch.Tensor] = None,
+        t: Optional[torch.Tensor] = None,
+        return_aux: bool = True,
+    ):
+        h_g = self.global_embed(z_e)
+        if self.mode == "r12_1" or self.cond is None:
+            return self.fuse_cached(h_g, None, t=None, return_aux=return_aux)
+        if f_e is None:
+            raise ValueError("{} requires f_e".format(self.mode))
+        f_prime = self.encode_local(f_e)
+        return self.fuse_cached(h_g, f_prime, t=t, return_aux=return_aux)
 
     def trainable_parameters(self):
         return [p for p in self.parameters() if p.requires_grad]

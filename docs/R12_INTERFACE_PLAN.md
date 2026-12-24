@@ -59,8 +59,11 @@ Evidence chain (paper): R12.2>R12.1 → local helps; R12.3>R12.2 → dynamics he
 | `scripts/run_recon_sdxl_r12.sh` | SDXL runner |
 | `scripts/show_recon_exp_r12_results.sh` | Feature table |
 
-Init: Global Head ← R8.2 ckpt (frozen); Local backbone ← R10-A ckpt (frozen); `γ` init `0.01`; train `DynamicCond` only (MSE to raw CLIP).  
-**R12.4-A:** do not retrain — `--clone_from` R12.3 `model_best_semantic.pth`, then force \(\gamma_t=0\) at forward.
+Init: Global Head ← R8.2 ckpt (frozen); Local backbone ← R10-A ckpt (frozen); train `DynamicCond` only (MSE to raw CLIP).  
+Dynamic \(\gamma\): `gamma_scale = softplus_inv(0.01)` so `softplus(gamma_scale)≈0.01`, then \(\gamma_t=\sigma(\mathrm{MLP}_\gamma(e_t))\cdot\mathrm{softplus}(\texttt{gamma\_scale})\).  
+Static \(\gamma\): parameter `0.01` directly.  
+**R12.4-A:** do not retrain — `--clone_from` R12.3 `model_best_semantic.pth`, then force \(\gamma_t=0\) at forward.  
+Generate: cache \(h_g,F'_E\) once; each step only `fuse_cached` / DynamicCond.
 
 ---
 

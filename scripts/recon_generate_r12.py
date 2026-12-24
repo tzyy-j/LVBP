@@ -168,7 +168,8 @@ def main():
 
             step_diag = []
 
-            def cond_fn(step_i, t, _hg=h_g, _fp=f_prime, _zi=z_i, _fi=f_i):
+            def cond_fn(step_i, t, _hg=h_g, _fp=f_prime):
+                # Use cached h_g / F'_E — only DynamicCond runs per step (no R10 re-encode).
                 t_scalar = t
                 if torch.is_tensor(t_scalar):
                     t_b = t_scalar.reshape(-1)[:1].to(device=device, dtype=torch.long)
@@ -181,11 +182,12 @@ def main():
                 else:
                     t_b = torch.tensor([int(t_scalar)], device=device, dtype=torch.long)
                 with torch.no_grad():
-                    if mode == "r12_1":
-                        h_t = _hg
-                        aux = {"h_g": _hg, "h_l": None, "gamma": None, "attn": None}
+                    if mode == "r12_1" or _fp is None:
+                        h_t, aux = model.fuse_cached(_hg, None, t=None)
                     else:
-                        h_t, aux = model(_zi, _fi, t=t_b.expand(_zi.shape[0]))
+                        h_t, aux = model.fuse_cached(
+                            _hg, _fp, t=t_b.expand(_hg.shape[0])
+                        )
                 if args.save_step_diag:
                     row = {
                         "subject": sub,
