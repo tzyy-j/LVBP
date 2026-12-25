@@ -66,23 +66,42 @@ bash scripts/run_r13_1_retrieval.sh
 # SUBJECTS=1 EPOCH=5 bash scripts/run_r13_control_multifreq.sh
 # bash scripts/run_r13_control_multifreq.sh
 
-# 2) If Top-1 is competitive with fair control, export features
-python scripts/r13_export_eeg_features.py \
-  --ckpt_root "$(cat logs/r13_1/ckpt_root.txt)"
+# 2) Merge-export Z_E + F_E (Sub1–2 + Sub3–10)
+python scripts/r13_merge_export_features.py \
+  --ckpt_a logs/main_eeg.py/r13_clip_nL2_t0p07_eeg_win6_uneq_conv_k10_s21/2026-12-24-12-51 \
+  --subjects_a 1-2 \
+  --ckpt_b logs/main_eeg.py/r13_clip_nL2_t0p07_eeg_win6_uneq_conv_k10_s21/2026-12-25-02-08 \
+  --subjects_b 3-10
 
-# 3) Later: R13.2–R13.5 (not implemented until R13.1 clears)
-# Before R13.2: verify OpenCLIP ViT-H weight SHA vs IP-Adapter image encoder
+# 3) Feature-level R13.2→R13.5 (no SDXL yet)
+CUDA_VISIBLE_DEVICES=2 bash scripts/run_recon_exp_r13.sh
+bash scripts/show_recon_exp_r13_results.sh
+
+# 4) SDXL smoke Sub1 (after feature training)
+MODE=r13_2 SUBJECTS=1 MAX_IMAGES=8 CUDA_VISIBLE_DEVICES=2 bash scripts/run_recon_sdxl_r13.sh
+MODE=r13_4 SUBJECTS=1 MAX_IMAGES=8 CUDA_VISIBLE_DEVICES=2 bash scripts/run_recon_sdxl_r13.sh
 ```
+
+## R13.2–R13.5 reconstruction
+
+| ID | What | Train |
+|----|------|-------|
+| **R13.2** | Global `Z_E` → light MLP → IP cond | train Global Head only |
+| **R13.3** | + static 6-window residual | freeze Global; train local+static γ |
+| **R13.4** | + timestep attention residual | freeze Global; train local+dynamic |
+| **R13.5-A** | γ≡0 ablation of R13.4 | clone, no retrain |
+| **R13.5-B** | static query (no t) | freeze Global; train local+static_query |
+
+Architecture reuses `models/recon_dynamic_cond.py` (same as R12).  
+**Difference:** features from R13.1 CLIP Stage1 (`logs/r13_cache/features`), **no** R8 RN50→CLIP bridge / no R10 MultiFreq local ckpt.
 
 ## Success criteria for R13.1
 
-- Val-selected mean **Top-1** competitive with **fair** MultiFreq control (same L2+temp).
+- Fair MultiFreq control (~76.5% Top-1) vs R13.1 CLIP (~30%) — retrieval gap attributed to image space.
 - **Top-5** / deterministic **2-way** logged; Test only once on `select.pth`.
 - Checkpoints under `logs/main_eeg.py/r13_clip_nL2_t0p07_eeg_win6_uneq_conv_k10_s21/<ts>/`.
-- Historical MultiFreq ckpts under `logs/main_eeg.py/rgb_disk_lf10_hf6_...` unchanged.
 
 ## Caveat
 
-CLIP is semantic-heavy; PixCorr / SSIM may not rise even if CLIP alignment improves.
-R13 tests whether removing RN50→CLIP conversion helps **semantic** consistency first.
-ViT-H **weight identity** with IP-Adapter must be verified before claiming R13.2 unified space.
+CLIP retrieval Top-1 is much lower than MultiFreq; R13.2–5 test whether **unified CLIP space still helps recon** despite weak retrieval.
+ViT-H **weight identity** with IP-Adapter should be verified before strong claims.

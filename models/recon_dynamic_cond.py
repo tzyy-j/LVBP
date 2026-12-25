@@ -24,6 +24,15 @@ from models.recon_temporal import (
 DEFAULT_TURBO_TIMESTEPS = (999, 749, 499, 249)
 
 R12_MODES = ("r12_1", "r12_2", "r12_3", "r12_4a", "r12_4b")
+# R13.2–R13.5 reuse the same h_g + residual architecture; EEG already CLIP-aligned.
+R13_MODES = ("r13_2", "r13_3", "r13_4", "r13_5a", "r13_5b")
+R13_TO_ARCH = {
+    "r13_2": "r12_1",   # global Z_E → light proj → IP cond
+    "r13_3": "r12_2",   # + static 6-window residual
+    "r13_4": "r12_3",   # + timestep-dynamic residual
+    "r13_5a": "r12_4a", # γ≡0 ablation of R13.4
+    "r13_5b": "r12_4b", # static query (no t) ablation
+}
 
 
 def softplus_inv(y: float, eps: float = 1e-8) -> float:
@@ -50,6 +59,31 @@ def normalize_r12_mode(mode: str) -> str:
     if m not in R12_MODES:
         raise ValueError("unknown R12 mode {!r}; expected {}".format(mode, R12_MODES))
     return m
+
+
+def normalize_r13_mode(mode: str) -> str:
+    m = mode.lower().replace("-", "_").strip()
+    aliases = {
+        "r13.2": "r13_2",
+        "r13.3": "r13_3",
+        "r13.4": "r13_4",
+        "r13.5a": "r13_5a",
+        "r13.5_a": "r13_5a",
+        "r13.5b": "r13_5b",
+        "r13.5_b": "r13_5b",
+        "global": "r13_2",
+        "static": "r13_3",
+        "dynamic": "r13_4",
+    }
+    m = aliases.get(m, m)
+    if m not in R13_MODES:
+        raise ValueError("unknown R13 mode {!r}; expected {}".format(mode, R13_MODES))
+    return m
+
+
+def r13_arch_mode(mode: str) -> str:
+    """Map R13 experiment id → shared DynamicCond architecture mode."""
+    return R13_TO_ARCH[normalize_r13_mode(mode)]
 
 
 def default_turbo_timesteps(num_steps: int = 4) -> Tuple[int, ...]:
@@ -341,6 +375,24 @@ def build_r12_model(
         freeze_global=freeze_global,
         freeze_local_encoder=freeze_local_encoder,
     )
+
+
+def build_r13_model(
+    mode: str,
+    gamma_init: float = 0.01,
+    freeze_global: bool = True,
+    freeze_local_encoder: bool = True,
+) -> R12Model:
+    """R13.2–R13.5: same modules as R12; Z_E already in CLIP space (no R8 bridge)."""
+    r13 = normalize_r13_mode(mode)
+    model = R12Model(
+        mode=r13_arch_mode(r13),
+        gamma_init=gamma_init,
+        freeze_global=freeze_global,
+        freeze_local_encoder=freeze_local_encoder,
+    )
+    model.r13_mode = r13  # type: ignore[attr-defined]
+    return model
 
 
 def pack_ip_adapter_embeds(h: torch.Tensor, device=None, dtype=None) -> torch.Tensor:
